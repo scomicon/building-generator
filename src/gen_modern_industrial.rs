@@ -43,7 +43,7 @@ pub(crate) fn generate_skyscraper(
         };
         let hw = (base_hw - setback).max(3);
         let hd = (base_hd - setback).max(3);
-        let is_floor = y == 2 || ((y - 2) % story_h == 0) || y == roof_y;
+        let is_floor = (y > 2 && (y - 2) % story_h == 0) || y == roof_y;
 
         for v in (cv - hd)..=(cv + hd) {
             for u in (cu - hw)..=(cu + hw) {
@@ -86,6 +86,9 @@ pub(crate) fn generate_skyscraper(
     for y in 2..=roof_y {
         set_uv(&mut blocks, grid, cu, y, cv - 1, PlannedBlock::simple("minecraft:iron_block"));
         set_uv(&mut blocks, grid, cu, y, cv, PlannedBlock::with_props("minecraft:ladder", vec![("facing", grid.dir_front())]));
+    }
+    for cy in (roof_y + 1)..=(roof_y + 2).min(h - 1) {
+        set_uv(&mut blocks, grid, cu, cy, cv, PlannedBlock::simple("minecraft:air"));
     }
     for y in (roof_y + 1)..=(h - 1) {
         set_uv(&mut blocks, grid, cu, y, cv - 1, PlannedBlock::simple(if y == h - 1 { "minecraft:sea_lantern" } else { "minecraft:iron_bars" }));

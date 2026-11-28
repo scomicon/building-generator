@@ -1113,20 +1113,17 @@ pub fn generate_settlement(
                 && !is_road[(pz * w + px) as usize]
                 && steps < 18
             {
-                let has_lot_stair_or_porch = (prev_y - 4..=prev_y + 2).any(|y| {
-                    blocks.get(&[px, y, pz]).is_some_and(|b| {
-                        b.block_id.ends_with("_stairs") || b.block_id.ends_with("_fence")
-                    })
+                let has_lot_stair = (prev_y - 4..=prev_y + 1).any(|y| {
+                    blocks
+                        .get(&[px, y, pz])
+                        .is_some_and(|b| b.block_id.ends_with("_stairs"))
                 });
-                if has_lot_stair_or_porch {
-                    if let Some(top_y) = (prev_y - 4..=prev_y + 2)
-                        .rev()
-                        .find(|&y| {
-                            blocks.get(&[px, y, pz]).is_some_and(|b| {
-                                b.block_id != "minecraft:air" && !b.block_id.ends_with("_fence")
-                            })
-                        })
-                    {
+                if has_lot_stair {
+                    if let Some(top_y) = (prev_y - 4..=prev_y + 1).rev().find(|&y| {
+                        blocks
+                            .get(&[px, y, pz])
+                            .is_some_and(|b| b.block_id.ends_with("_stairs"))
+                    }) {
                         prev_y = top_y;
                     }
                     px += sx_step;
@@ -1191,6 +1188,43 @@ pub fn generate_settlement(
                 px += sx_step;
                 pz += sz_step;
                 steps += 1;
+            }
+            // If walkway meets a road at a `>= 2` height delta, bridge the curb smoothly onto the street.
+            if (1..(w - 1)).contains(&px)
+                && (1..(d - 1)).contains(&pz)
+                && is_road[(pz * w + px) as usize]
+            {
+                let road_y = road_y_grid[(pz * w + px) as usize];
+                if (prev_y - road_y).abs() >= 2 {
+                    let stair_id = pal.pick_stair(MaterialPalette::SLOT_STAIR_BLOCK, seed, px, prev_y, pz);
+                    let dir = if prev_y > road_y {
+                        match lot.facing {
+                            CardinalFacing::South => "north",
+                            CardinalFacing::North => "south",
+                            CardinalFacing::East => "west",
+                            CardinalFacing::West => "east",
+                        }
+                    } else {
+                        match lot.facing {
+                            CardinalFacing::South => "south",
+                            CardinalFacing::North => "north",
+                            CardinalFacing::East => "east",
+                            CardinalFacing::West => "west",
+                        }
+                    };
+                    let step_y = if prev_y > road_y { prev_y - 1 } else { prev_y + 1 };
+                    let curb_y = road_y.min(step_y);
+                    for fy in (curb_y - 1).clamp(-16, step_y)..step_y {
+                        blocks.insert(
+                            [px, fy, pz],
+                            PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FOUNDATION, seed, px, fy, pz)),
+                        );
+                    }
+                    blocks.insert([px, step_y, pz], make_stair(&stair_id, dir, "bottom"));
+                    for cy in (step_y + 1)..=(step_y + 3) {
+                        blocks.insert([px, cy, pz], PlannedBlock::simple("minecraft:air"));
+                    }
+                }
             }
             // L-bend perpendicular fallback if straight walk did not reach an avenue.
             if (1..(w - 1)).contains(&px)

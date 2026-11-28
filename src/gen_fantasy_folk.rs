@@ -42,7 +42,7 @@ pub(crate) fn generate_mage_tower(
         };
         let shift_u = if y >= waist_top - 1 && y <= waist_top + 2 { 1 } else { 0 };
         let c_cur_u = (cu + shift_u).min(grid.w - r - 2);
-        let is_floor = y == 2 || y == waist_top + 1 || y == top_chamber;
+        let is_floor = y == waist_top + 1 || y == top_chamber;
         for v in (cv - r)..=(cv + r) {
             for u in (c_cur_u - r)..=(c_cur_u + r) {
                 let d = (u - c_cur_u).abs().max((v - cv).abs());
@@ -89,7 +89,7 @@ pub(crate) fn generate_mage_tower(
         &mut blocks,
         grid,
         cu + 1,
-        3,
+        2,
         cv,
         PlannedBlock::with_props("minecraft:chest", vec![("facing", grid.dir_right()), ("type", "single")]),
     );
@@ -97,7 +97,7 @@ pub(crate) fn generate_mage_tower(
         &mut blocks,
         grid,
         cu + 1,
-        3,
+        2,
         cv - 1,
         PlannedBlock::with_props(
             "minecraft:brewing_stand",
@@ -108,16 +108,19 @@ pub(crate) fn generate_mage_tower(
             ],
         ),
     );
-    for y in 2..=top_chamber {
+    for y in 2..=(waist_top + 1) {
         set_uv(&mut blocks, grid, cu - 1, y, cv - 1, PlannedBlock::simple("minecraft:purpur_pillar"));
         set_uv(&mut blocks, grid, cu - 1, y, cv, PlannedBlock::with_props("minecraft:ladder", vec![("facing", grid.dir_front())]));
+    }
+    for cy in (waist_top + 2)..=(waist_top + 3).min(top_chamber - 1) {
+        set_uv(&mut blocks, grid, cu - 1, cy, cv, PlannedBlock::simple("minecraft:air"));
     }
     if base_r >= 2 {
         set_uv(
             &mut blocks,
             grid,
             cu - 1,
-            3,
+            2,
             cv + 1,
             PlannedBlock::simple("minecraft:bookshelf"),
         );
@@ -657,10 +660,22 @@ pub(crate) fn generate_alpine_chalet(
         }
     }
 
-    // Wraparound Wooden Front Balcony at 2nd floor (`v1 + 1`, `y = 5`)!
+    // Wraparound Wooden Front Balcony at 2nd floor (`v1 + 1`, `y = 5`) + Guarded Center Landing & Balcony Door!
     for u in (u0 - 1)..=(u1 + 1) {
         set_uv(&mut blocks, grid, u, 5, v1 + 1, PlannedBlock::simple("minecraft:spruce_planks"));
-        set_uv(&mut blocks, grid, u, 6, v1 + 1, PlannedBlock::simple("minecraft:spruce_fence"));
+        if (u - cu).abs() > 1 {
+            set_uv(&mut blocks, grid, u, 6, v1 + 1, PlannedBlock::simple("minecraft:spruce_fence"));
+        } else if v1 + 2 < grid.d {
+            set_uv(&mut blocks, grid, u, 5, v1 + 2, PlannedBlock::simple("minecraft:spruce_planks"));
+            set_uv(&mut blocks, grid, u, 6, v1 + 2, PlannedBlock::simple("minecraft:spruce_fence"));
+            set_uv(&mut blocks, grid, u, 6, v1 + 1, PlannedBlock::simple("minecraft:air"));
+            set_uv(&mut blocks, grid, u, 7, v1 + 1, PlannedBlock::simple("minecraft:air"));
+        } else if u != cu {
+            set_uv(&mut blocks, grid, u, 6, v1 + 1, PlannedBlock::simple("minecraft:spruce_fence"));
+        } else {
+            set_uv(&mut blocks, grid, u, 6, v1 + 1, PlannedBlock::simple("minecraft:air"));
+            set_uv(&mut blocks, grid, u, 7, v1 + 1, PlannedBlock::simple("minecraft:air"));
+        }
     }
     // Wide Low-Pitch Overhanging Alpine Roof (+2 blocks out) + Tall Exterior Stone Hearth Chimney!
     build_gable_roof(&mut blocks, grid, pal, seed, u0 - 2, u1 + 2, v0 - 2, v1 + 2, wall_top, h, true);
@@ -670,6 +685,15 @@ pub(crate) fn generate_alpine_chalet(
     set_uv(&mut blocks, grid, u0 + 2, 2, v0 + 2, PlannedBlock::simple("minecraft:campfire"));
     for y in 2..=5 {
         set_uv(&mut blocks, grid, u1 - 1, y, v0 + 1, PlannedBlock::with_props("minecraft:ladder", vec![("facing", grid.dir_front())]));
+    }
+    set_uv(&mut blocks, grid, u1 - 1, 6, v0 + 1, PlannedBlock::simple("minecraft:air"));
+    set_uv(&mut blocks, grid, u1 - 1, 7, v0 + 1, PlannedBlock::simple("minecraft:air"));
+    set_uv(&mut blocks, grid, u1 - 1, 6, v0 + 2, PlannedBlock::simple("minecraft:air"));
+    set_uv(&mut blocks, grid, u1 - 1, 7, v0 + 2, PlannedBlock::simple("minecraft:air"));
+    if wall_top >= 8 {
+        set_uv(&mut blocks, grid, cu, 6, v1 - 1, PlannedBlock::simple("minecraft:air"));
+        set_uv(&mut blocks, grid, cu, 7, v1 - 1, PlannedBlock::simple("minecraft:air"));
+        place_door_stack(&mut blocks, grid, pal, cu, 6, v1);
     }
 
     let door_pos = Some(place_door_stack(&mut blocks, grid, pal, cu, 2, v1));
@@ -743,6 +767,19 @@ pub(crate) fn generate_desert_kasbah(
     for dv in -1..=1 {
         for du in -1..=1 {
             set_uv(&mut blocks, grid, pu + du, 6, cv - 1 + dv, make_leaves(&leaf_id));
+        }
+    }
+    // Sandstone ladder & solid column rising from oasis courtyard onto the encircling `ring_top` terrace!
+    let lad_u = u0 + 3;
+    let lad_v = v0 + 2;
+    if grid.in_bounds(lad_u, lad_v) && lad_v + 1 < v1 {
+        for y in 2..=ring_top {
+            set_uv(&mut blocks, grid, lad_u, y, lad_v, PlannedBlock::simple("minecraft:cut_sandstone"));
+            set_uv(&mut blocks, grid, lad_u, y, lad_v + 1, PlannedBlock::with_props("minecraft:ladder", vec![("facing", grid.dir_front())]));
+        }
+        for cy in (ring_top + 1)..=(ring_top + 2).min(h - 1) {
+            set_uv(&mut blocks, grid, lad_u, cy, lad_v + 1, PlannedBlock::simple("minecraft:air"));
+            set_uv(&mut blocks, grid, lad_u, cy, lad_v, PlannedBlock::simple("minecraft:air"));
         }
     }
     let door_pos = Some(place_door_stack(&mut blocks, grid, pal, cu, 2, v1));

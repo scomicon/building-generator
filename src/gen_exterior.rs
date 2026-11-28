@@ -678,6 +678,8 @@ pub(crate) fn build_entrance_and_porch(
                     step_y
                 };
                 let mut sv = stair_start_v;
+                let mut last_sv = (stair_start_v - 1).min(grid.d - 1);
+                let mut last_sy = step_y;
                 while sv < grid.d && !is_fp(grid, fp, du, sv) {
                     let ground_rel = if adapt_terrain {
                         terrain_rel_at(terrain_offsets, grid, du, sv).clamp(-16, 12)
@@ -702,6 +704,8 @@ pub(crate) fn build_entrance_and_porch(
                                 set_uv(blocks, grid, step_u, ay, sv, PlannedBlock::simple("minecraft:air"));
                             }
                         }
+                        last_sy = ground_rel;
+                        last_sv = sv;
                         break;
                     }
                     for step_u in du..=door_u1 {
@@ -740,8 +744,49 @@ pub(crate) fn build_entrance_and_porch(
                             }
                         }
                     }
+                    last_sy = sy;
+                    last_sv = sv;
                     sy -= 1;
                     sv += 1;
+                }
+                // Lateral switchback steps along `grid.d - 1` if plot border truncated straight descent early.
+                let edge_ground = if adapt_terrain && last_sv < grid.d {
+                    terrain_rel_at(terrain_offsets, grid, du, last_sv).clamp(-16, 12)
+                } else {
+                    initial_ground
+                };
+                if last_sy > edge_ground + 1 && !spec.on_stilts {
+                    let lat_dir = if du + 1 < grid.w / 2 { 1 } else { -1 };
+                    let mut lat_u = du + lat_dir;
+                    let mut lat_y = last_sy - 1;
+                    let lat_v = last_sv.clamp(0, grid.d - 1);
+                    while lat_y > edge_ground && grid.in_bounds(lat_u, lat_v) && !is_fp(grid, fp, lat_u, lat_v) {
+                        let g_at = if adapt_terrain {
+                            terrain_rel_at(terrain_offsets, grid, lat_u, lat_v).clamp(-16, 12)
+                        } else {
+                            0
+                        };
+                        if lat_y <= g_at {
+                            break;
+                        }
+                        for fy in g_at.max(-16)..lat_y {
+                            set_uv(blocks, grid, lat_u, fy, lat_v, PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FOUNDATION, seed, lat_u, fy, lat_v)));
+                        }
+                        let face = grid.uv_to_mc_dir(-lat_dir, 0);
+                        set_uv(
+                            blocks,
+                            grid,
+                            lat_u,
+                            lat_y,
+                            lat_v,
+                            make_stair(&pal.pick_stair(MaterialPalette::SLOT_STAIR_BLOCK, seed, lat_u, lat_y, lat_v), face, "bottom"),
+                        );
+                        for ay in (lat_y + 1)..=(lat_y + 3) {
+                            set_uv(blocks, grid, lat_u, ay, lat_v, PlannedBlock::simple("minecraft:air"));
+                        }
+                        lat_u += lat_dir;
+                        lat_y -= 1;
+                    }
                 }
             }
         }
@@ -764,7 +809,8 @@ pub(crate) fn build_windows_and_balcony(
     seed: u64,
     noise: NoiseField,
     rng: &mut SplitMix64,
-) {
+) -> Vec<(i32, i32)> {
+    let mut upper_door_uv = Vec::new();
     let win_rhythm = rng.range_i32(0, 2);
     if spec.window_density > 0.01 && spec.category != BuildCategory::Pavilion {
         for f in 0..i32::from(spec.floors) {
@@ -1095,50 +1141,188 @@ pub(crate) fn build_windows_and_balcony(
     {
         let upper_mask = upper_fp.unwrap_or(fp);
         if is_fp(grid, upper_mask, du, dv) {
+            // Advance `wall_v` outward when `overhang_jetty` projects Floor 2 past ground `dv`.
+            let mut wall_v = dv;
+            while grid.in_bounds(du, wall_v + 1) && is_fp(grid, upper_mask, du, wall_v + 1) {
+                wall_v += 1;
+            }
             let balc_y = i32::from(spec.foundation_height) + i32::from(spec.floor_height);
-            for bu in (du - 2)..=(du + 2) {
-                let bv = dv + 1;
-                if grid.in_bounds(bu, bv)
-                    && !is_fp(grid, fp, bu, bv)
-                    && !is_fp(grid, upper_mask, bu, bv)
-                {
-                    set_uv(blocks, grid, bu, balc_y, bv, PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR, seed, bu, balc_y, bv)));
-                    set_uv(
-                        blocks,
-                        grid,
-                        bu,
-                        balc_y - 1,
-                        bv,
-                        make_stair(&pal.pick_stair(MaterialPalette::SLOT_ROOF, seed, bu, balc_y - 1, bv), grid.dir_back(), "top"),
-                    );
-                    set_uv(
-                        blocks,
-                        grid,
-                        bu,
-                        balc_y + 1,
-                        bv,
-                        PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FENCE, seed, bu, balc_y + 1, bv)),
-                    );
-                    if (bu == du - 2 || bu == du + 2)
-                        && !is_solid_or_occupied(blocks, grid, bu, balc_y + 2, bv)
+            let bv = wall_v + 1;
+            let bv2 = wall_v + 2;
+            let can_extend_deep = grid.in_bounds(du, bv2)
+                && !is_fp(grid, fp, du, bv2)
+                && !is_fp(grid, upper_mask, du, bv2);
+            let has_balc_floor = grid.in_bounds(du, bv)
+                && !is_fp(grid, fp, du, bv)
+                && !is_fp(grid, upper_mask, du, bv);
+            if has_balc_floor
+                && is_fp(grid, upper_mask, du, wall_v - 1)
+                && !stairwell_uv.contains(&(du, wall_v))
+                && !stairwell_uv.contains(&(du, wall_v - 1))
+            {
+                let clear_ground_headroom =
+                    balc_y - 1 > i32::from(spec.foundation_height) + 2;
+                for bu in (du - 2)..=(du + 2) {
+                    if grid.in_bounds(bu, bv)
+                        && !is_fp(grid, fp, bu, bv)
+                        && !is_fp(grid, upper_mask, bu, bv)
                     {
-                        let balc_light = pal.pick(MaterialPalette::SLOT_LIGHT, seed, bu, balc_y + 2, bv);
-                        let top_pot = if bu < du {
-                            "minecraft:potted_flowering_azalea_bush".to_owned()
-                        } else if is_lantern(&balc_light) {
-                            balc_light
+                        set_uv(
+                            blocks,
+                            grid,
+                            bu,
+                            balc_y,
+                            bv,
+                            PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR, seed, bu, balc_y, bv)),
+                        );
+                        if clear_ground_headroom {
+                            set_uv(
+                                blocks,
+                                grid,
+                                bu,
+                                balc_y - 1,
+                                bv,
+                                make_stair(&pal.pick_stair(MaterialPalette::SLOT_ROOF, seed, bu, balc_y - 1, bv), grid.dir_back(), "top"),
+                            );
+                        }
+                        let is_side_edge = bu == du - 2 || bu == du + 2;
+                        let need_front_rail = !can_extend_deep && bu != du;
+                        if is_side_edge || need_front_rail {
+                            set_uv(
+                                blocks,
+                                grid,
+                                bu,
+                                balc_y + 1,
+                                bv,
+                                PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FENCE, seed, bu, balc_y + 1, bv)),
+                            );
                         } else {
-                            style_pot(spec.style).to_owned()
-                        };
-                        set_uv(blocks, grid, bu, balc_y + 2, bv, PlannedBlock::simple(top_pot));
+                            set_uv(blocks, grid, bu, balc_y + 1, bv, PlannedBlock::simple("minecraft:air"));
+                        }
+                        set_uv(blocks, grid, bu, balc_y + 2, bv, PlannedBlock::simple("minecraft:air"));
+                        if is_side_edge
+                            && !is_solid_or_occupied(blocks, grid, bu, balc_y + 2, bv)
+                        {
+                            let balc_light = pal.pick(MaterialPalette::SLOT_LIGHT, seed, bu, balc_y + 2, bv);
+                            let top_pot = if bu < du {
+                                "minecraft:potted_flowering_azalea_bush".to_owned()
+                            } else if is_lantern(&balc_light) {
+                                balc_light
+                            } else {
+                                style_pot(spec.style).to_owned()
+                            };
+                            set_uv(blocks, grid, bu, balc_y + 2, bv, PlannedBlock::simple(top_pot));
+                        }
+                    }
+                    if can_extend_deep
+                        && (bu - du).abs() <= 1
+                        && grid.in_bounds(bu, bv2)
+                        && !is_fp(grid, fp, bu, bv2)
+                        && !is_fp(grid, upper_mask, bu, bv2)
+                    {
+                        set_uv(
+                            blocks,
+                            grid,
+                            bu,
+                            balc_y,
+                            bv2,
+                            PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR, seed, bu, balc_y, bv2)),
+                        );
+                        set_uv(
+                            blocks,
+                            grid,
+                            bu,
+                            balc_y + 1,
+                            bv2,
+                            PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FENCE, seed, bu, balc_y + 1, bv2)),
+                        );
+                        set_uv(blocks, grid, bu, balc_y + 2, bv2, PlannedBlock::simple("minecraft:air"));
                     }
                 }
+                if !can_extend_deep {
+                    set_uv(
+                        blocks,
+                        grid,
+                        du,
+                        balc_y + 1,
+                        bv,
+                        PlannedBlock::with_props(
+                            pal.pick(MaterialPalette::SLOT_FENCE_GATE, seed, du, balc_y + 1, bv),
+                            vec![("facing", grid.dir_front()), ("open", "false")],
+                        ),
+                    );
+                }
+                // Place complete 2-high balcony door at `(du, balc_y + 1..=2, wall_v)` with interior & exterior clearance.
+                let balc_door_id = pal.pick(MaterialPalette::SLOT_DOOR, seed, du, balc_y + 1, wall_v);
+                set_uv(
+                    blocks,
+                    grid,
+                    du,
+                    balc_y,
+                    wall_v,
+                    PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR_UPPER, seed, du, balc_y, wall_v)),
+                );
+                set_uv(
+                    blocks,
+                    grid,
+                    du,
+                    balc_y,
+                    wall_v - 1,
+                    PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR_UPPER, seed, du, balc_y, wall_v - 1)),
+                );
+                for dy in 1..=2 {
+                    set_uv(blocks, grid, du, balc_y + dy, wall_v - 1, PlannedBlock::simple("minecraft:air"));
+                    set_uv(blocks, grid, du, balc_y + dy, bv, PlannedBlock::simple("minecraft:air"));
+                }
+                set_uv(
+                    blocks,
+                    grid,
+                    du,
+                    balc_y + 1,
+                    wall_v,
+                    PlannedBlock::with_props(
+                        balc_door_id.clone(),
+                        vec![
+                            ("facing", grid.dir_front()),
+                            ("half", "lower"),
+                            ("hinge", "left"),
+                            ("open", "false"),
+                        ],
+                    ),
+                );
+                set_uv(
+                    blocks,
+                    grid,
+                    du,
+                    balc_y + 2,
+                    wall_v,
+                    PlannedBlock::with_props(
+                        balc_door_id,
+                        vec![
+                            ("facing", grid.dir_front()),
+                            ("half", "upper"),
+                            ("hinge", "left"),
+                            ("open", "false"),
+                        ],
+                    ),
+                );
+                if balc_y + 3 < i32::from(spec.floor_height) * i32::from(spec.floors) + i32::from(spec.foundation_height) {
+                    set_uv(
+                        blocks,
+                        grid,
+                        du,
+                        balc_y + 3,
+                        wall_v,
+                        PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_WALL_UPPER, seed, du, balc_y + 3, wall_v)),
+                    );
+                }
+                upper_door_uv.push((du, wall_v));
+                upper_door_uv.push((du, wall_v - 1));
+                upper_door_uv.push((du, bv));
             }
-            set_uv(blocks, grid, du, balc_y + 1, dv, PlannedBlock::simple("minecraft:air"));
-            set_uv(blocks, grid, du, balc_y + 2, dv, PlannedBlock::simple("minecraft:air"));
-            set_uv(blocks, grid, du, balc_y + 1, dv + 1, PlannedBlock::simple("minecraft:air"));
         }
     }
+    upper_door_uv
 }
 
 /// Finds a clear `rw x rd` courtyard rectangle `(left_u, top_v)` outside walls, occupied props, and the front walkway.

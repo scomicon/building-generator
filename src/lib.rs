@@ -6675,4 +6675,385 @@ mod tests {
         // 4. Full GUI widget tooltip coverage audit across all 4 tabs & modals (EN/RU)
         test_audit_menu_tooltips();
     }
+
+    #[test]
+    fn v074_all_upper_floors_and_doors_are_reachable_by_stairs() {
+        use std::collections::{HashSet, VecDeque};
+
+        fn is_passable_block(bp: &crate::gen_common::GeneratedBlueprint, pos: [i32; 3]) -> bool {
+            match bp.blocks.get(&pos) {
+                None => true,
+                Some(b) => {
+                    let id = b.block_id.as_str();
+                    id == "minecraft:air"
+                        || id == "minecraft:ladder"
+                        || (id.ends_with("_door") && !id.ends_with("_trapdoor"))
+                        || id.ends_with("_fence_gate")
+                        || id.ends_with("_carpet")
+                        || id.ends_with("_pressure_plate")
+                        || id.ends_with("_button")
+                        || id.ends_with("_banner")
+                        || id.ends_with("_sign")
+                        || id.ends_with("rail")
+                        || id.ends_with("torch")
+                        || id.ends_with("lantern")
+                        || id.ends_with("candle")
+                        || matches!(
+                            id,
+                            "minecraft:flower_pot"
+                                | "minecraft:snow"
+                                | "minecraft:short_grass"
+                                | "minecraft:fern"
+                                | "minecraft:wildflowers"
+                                | "minecraft:pink_petals"
+                                | "minecraft:leaf_litter"
+                                | "minecraft:vine"
+                        )
+                        || id.starts_with("minecraft:potted_")
+                }
+            }
+        }
+
+        fn has_solid_floor_below(
+            bp: &crate::gen_common::GeneratedBlueprint,
+            [x, y, z]: [i32; 3],
+        ) -> bool {
+            let below = [x, y - 1, z];
+            if let Some(b) = bp.blocks.get(&below) {
+                let id = b.block_id.as_str();
+                id != "minecraft:air" && id != "minecraft:water" && id != "minecraft:lava"
+            } else {
+                // Ground layer y == 0 rests on world surface at y = 0 for flat tests.
+                y <= 1
+            }
+        }
+
+        fn can_stand_at(bp: &crate::gen_common::GeneratedBlueprint, pos: [i32; 3]) -> bool {
+            let [x, y, z] = pos;
+            let on_ladder = bp
+                .blocks
+                .get(&pos)
+                .is_some_and(|b| b.block_id == "minecraft:ladder")
+                || bp
+                    .blocks
+                    .get(&[x, y - 1, z])
+                    .is_some_and(|b| b.block_id == "minecraft:ladder");
+            (on_ladder || has_solid_floor_below(bp, pos))
+                && is_passable_block(bp, [x, y, z])
+                && is_passable_block(bp, [x, y + 1, z])
+        }
+
+        fn bfs_reachable(
+            bp: &crate::gen_common::GeneratedBlueprint,
+            seeds: &[[i32; 3]],
+        ) -> HashSet<[i32; 3]> {
+            let mut visited = HashSet::new();
+            let mut queue = VecDeque::new();
+            for &s in seeds {
+                if can_stand_at(bp, s) && visited.insert(s) {
+                    queue.push_back(s);
+                }
+            }
+            while let Some([x, y, z]) = queue.pop_front() {
+                // Vertical ladder climbing.
+                let here_ladder = bp
+                    .blocks
+                    .get(&[x, y, z])
+                    .is_some_and(|b| b.block_id == "minecraft:ladder");
+                for dy in [-1, 1] {
+                    let np = [x, y + dy, z];
+                    let next_ladder = bp
+                        .blocks
+                        .get(&np)
+                        .is_some_and(|b| b.block_id == "minecraft:ladder");
+                    if (here_ladder || next_ladder)
+                        && can_stand_at(bp, np)
+                        && visited.insert(np)
+                    {
+                        queue.push_back(np);
+                    }
+                }
+                // Cardinal steps (`dy in -2..=1`).
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    for dy in -2..=1 {
+                        if dy == 1 && !is_passable_block(bp, [x, y + 2, z]) {
+                            continue;
+                        }
+                        let np = [x + dx, y + dy, z + dz];
+                        if (-12..=56).contains(&np[1])
+                            && (0..i32::from(bp.width)).contains(&np[0])
+                            && (0..i32::from(bp.depth)).contains(&np[2])
+                            && can_stand_at(bp, np)
+                            && visited.insert(np)
+                        {
+                            queue.push_back(np);
+                        }
+                    }
+                }
+            }
+            visited
+        }
+
+        fn seed_from_door_and_rim(bp: &crate::gen_common::GeneratedBlueprint) -> Vec<[i32; 3]> {
+            let mut seeds = Vec::new();
+            let w = i32::from(bp.width);
+            let d = i32::from(bp.depth);
+            for y in 1..=4 {
+                for x in 0..w {
+                    seeds.push([x, y, 0]);
+                    seeds.push([x, y, d - 1]);
+                }
+                for z in 0..d {
+                    seeds.push([0, y, z]);
+                    seeds.push([w - 1, y, z]);
+                }
+            }
+            // Fallback exterior yard approaches in case perimeter has cliff drop.
+            if let Some([dx, dy, dz]) = bp.door_pos {
+                for dz_out in 1..=3 {
+                    seeds.push([dx, dy, dz + dz_out]);
+                    seeds.push([dx, dy - 1, dz + dz_out]);
+                    seeds.push([dx - dz_out, dy, dz]);
+                }
+            }
+            seeds
+        }
+
+        // 1. Standard multi-story houses/towers/forges across all styles, sizes & facings.
+        let configs = [
+            (BuildCategory::House, BuildStyle::Steampunk, 11, 11, 12, "двухэтажный дом с балконом", 101),
+            (BuildCategory::House, BuildStyle::Steampunk, 15, 13, 14, "двухэтажный особняк с террасой и галереей", 202),
+            (BuildCategory::House, BuildStyle::Medieval, 15, 13, 14, "двухэтажный дом с флигелем и террасой", 303),
+            (BuildCategory::House, BuildStyle::Japanese, 15, 13, 14, "чайный дом с террасой энгава", 404),
+            (BuildCategory::House, BuildStyle::Modern, 15, 13, 14, "двухэтажная вилла с плоской крышей и террасой", 505),
+            (BuildCategory::House, BuildStyle::Cottage, 9, 9, 12, "двухэтажный коттедж с балконом", 606),
+            (BuildCategory::Tower, BuildStyle::Steampunk, 9, 9, 15, "трехэтажная башня с часами", 707),
+            (BuildCategory::Tower, BuildStyle::Medieval, 11, 11, 16, "маяк на скале", 808),
+            (BuildCategory::Forge, BuildStyle::Steampunk, 13, 11, 14, "двухэтажная кузница мастерская", 909),
+            (BuildCategory::Castle, BuildStyle::Gothic, 17, 15, 16, "двухэтажный готический замок с башенкой", 1010),
+        ];
+
+        for &(cat, style, w, d, h, desc, seed) in &configs {
+            for &facing in &[CardinalFacing::South, CardinalFacing::West] {
+                let req = BuildRequest {
+                    dimension: "minecraft:overworld".into(),
+                    origin_x: 0,
+                    origin_y: 64,
+                    origin_z: 0,
+                    width: w,
+                    depth: d,
+                    height: h,
+                    category: cat,
+                    style,
+                    facing,
+                    noise_level: NoiseLevel::Balanced,
+                    seed,
+                    description: desc.into(),
+                    adapt_terrain: false,
+                    air_only: false,
+                    wear_pct: 0,
+                    overgrowth_pct: 0,
+                    biome_hint: String::new(),
+                    palette: MaterialPalette::preset_for_style(style),
+                    living_decor: true,
+                    spawn_npcs: false,
+                    blend_radius: 0,
+                };
+                let bp = generate_blueprint(&req, None);
+                let reach = bfs_reachable(&bp, &seed_from_door_and_rim(&bp));
+
+                // Every 2nd+ floor must be reachable cleanly from outside ground!
+                if bp.spec.floors >= 2 {
+                    let f2_feet_y = i32::from(bp.spec.foundation_height) + i32::from(bp.spec.floor_height) + 1;
+                    if !reach.iter().any(|p| p[1] == f2_feet_y) {
+                        let door_in = bp.door_pos.is_some_and(|dp| reach.contains(&dp));
+                        let stairs: Vec<([i32; 3], &str)> = bp
+                            .blocks
+                            .iter()
+                            .filter(|([_, y, _], b)| {
+                                *y <= f2_feet_y + 1
+                                    && ((b.block_id.ends_with("_stairs")
+                                        && !b.block_id.contains("deepslate"))
+                                        || b.block_id == "minecraft:ladder")
+                            })
+                            .map(|(&p, b)| (p, b.block_id.as_str()))
+                            .take(40)
+                            .collect();
+                        let interior_probe = [i32::from(bp.width) / 2, i32::from(bp.spec.foundation_height) + 1, i32::from(bp.depth) / 2];
+                        let stair_slice: Vec<([i32; 3], &str)> = bp
+                            .blocks
+                            .iter()
+                            .filter(|([x, y, z], _)| (6..=12).contains(x) && (3..=8).contains(y) && (7..=9).contains(z))
+                            .map(|(&p, b)| (p, b.block_id.as_str()))
+                            .collect();
+                        let max_y = reach.iter().map(|p| p[1]).max().unwrap_or(-99);
+                        panic!(
+                            "2nd floor (feet y={f2_feet_y}) unreachable for {cat:?}/{style:?} {w}x{d}x{h} '{desc}' facing={facing:?}; bp={}x{}, door={:?} in={door_in}, center_in={}, max_reach_y={max_y}, slice={stair_slice:?}, stairs/ladders={stairs:?}",
+                            bp.width,
+                            bp.depth,
+                            bp.door_pos,
+                            reach.contains(&interior_probe)
+                        );
+                    }
+                }
+
+                // Every lower door block in the entire structure must be reachable with pass-through space.
+                for (&dpos, dblk) in &bp.blocks {
+                    if dblk.block_id.ends_with("_door")
+                        && !dblk.block_id.ends_with("_trapdoor")
+                        && dblk.props.iter().any(|&(k, v)| k == "half" && v == "lower")
+                    {
+                        assert!(
+                            reach.contains(&dpos),
+                            "Door at {dpos:?} ({}) unreachable in {cat:?}/{style:?} '{desc}' facing={facing:?}",
+                            dblk.block_id
+                        );
+                        let adj_walk = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                            .into_iter()
+                            .filter(|&(dx, dz)| reach.contains(&[dpos[0] + dx, dpos[1], dpos[2] + dz]))
+                            .count();
+                        if adj_walk < 2 {
+                            let dbg: Vec<String> = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+                                .into_iter()
+                                .map(|(dx, dz)| {
+                                    let p = [dpos[0] + dx, dpos[1], dpos[2] + dz];
+                                    let below = bp.blocks.get(&[p[0], p[1] - 1, p[2]]).map(|b| b.block_id.as_str()).unwrap_or("<none>");
+                                    let feet = bp.blocks.get(&p).map(|b| b.block_id.as_str()).unwrap_or("<none>");
+                                    let head = bp.blocks.get(&[p[0], p[1] + 1, p[2]]).map(|b| b.block_id.as_str()).unwrap_or("<none>");
+                                    format!("({dx},{dz}):[{below}|{feet}|{head}]in={}", reach.contains(&p))
+                                })
+                                .collect();
+                            panic!(
+                                "Door at {dpos:?} ({}) blocked (adj_walk={adj_walk}) in {cat:?}/{style:?} '{desc}' facing={facing:?}: {}",
+                                dblk.block_id,
+                                dbg.join(" ")
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Steampunk Settlement (flat + hillside): every door across all town lots must be reachable from plaza!
+        for sloped in [false, true] {
+            let sw = 45u16;
+            let sd = 45u16;
+            let terrain_vec: Vec<i32> = if sloped {
+                (0..i32::from(sd))
+                    .flat_map(|z| (0..i32::from(sw)).map(move |x| ((x + z) as i32 / 9) - 4))
+                    .collect()
+            } else {
+                vec![0i32; usize::from(sw) * usize::from(sd)]
+            };
+            let req = BuildRequest {
+                dimension: "minecraft:overworld".into(),
+                origin_x: 0,
+                origin_y: 64,
+                origin_z: 0,
+                width: sw,
+                depth: sd,
+                height: 22,
+                category: BuildCategory::Settlement,
+                style: BuildStyle::Steampunk,
+                facing: CardinalFacing::South,
+                noise_level: NoiseLevel::Balanced,
+                seed: 7402,
+                description: "стимпанк городок с площадью и улочками".into(),
+                adapt_terrain: sloped,
+                air_only: false,
+                wear_pct: 0,
+                overgrowth_pct: 0,
+                biome_hint: String::new(),
+                palette: MaterialPalette::preset_for_style(BuildStyle::Steampunk),
+                living_decor: true,
+                spawn_npcs: false,
+                blend_radius: 0,
+            };
+            let bp = generate_blueprint(&req, sloped.then_some(terrain_vec.as_slice()));
+            let center_y = if sloped { terrain_vec[(22 * usize::from(sw)) + 22] } else { 0 };
+            let mut seeds = vec![
+                [22, center_y + 1, 22],
+                [22, center_y + 1, 25],
+            ];
+            if let Some(dp) = bp.door_pos {
+                seeds.push(dp);
+            }
+            let reach = bfs_reachable(&bp, &seeds);
+            for (&dpos, dblk) in &bp.blocks {
+                if dblk.block_id.ends_with("_door")
+                    && !dblk.block_id.ends_with("_trapdoor")
+                    && dblk.props.iter().any(|&(k, v)| k == "half" && v == "lower")
+                {
+                    assert!(
+                        reach.contains(&dpos),
+                        "Settlement door at {dpos:?} ({}) unreachable from plaza (sloped={sloped})",
+                        dblk.block_id
+                    );
+                }
+            }
+        }
+
+        // 3. Dedicated multi-floor landmarks & categories all connect ground -> upper floors/balconies!
+        let landmarks: &[(&str, BuildCategory, BuildStyle, u16, u16, u16, i32)] = &[
+            ("ратуша", BuildCategory::House, BuildStyle::Classical, 19, 17, 18, 8),
+            ("оперный театр", BuildCategory::House, BuildStyle::Classical, 17, 17, 16, 6),
+            ("дирижабль небесный причал", BuildCategory::Engineering, BuildStyle::Steampunk, 17, 17, 18, 10),
+            ("замок с двором бейли", BuildCategory::Castle, BuildStyle::Medieval, 19, 19, 18, 8),
+            ("городские ворота барбакан", BuildCategory::Castle, BuildStyle::Medieval, 17, 13, 16, 9),
+            ("башня мага", BuildCategory::Tower, BuildStyle::Gothic, 13, 13, 18, 9),
+            ("альпийское шале", BuildCategory::House, BuildStyle::Nordic, 15, 13, 15, 6),
+            ("пустынная касба риад", BuildCategory::House, BuildStyle::Desert, 17, 15, 16, 9),
+            ("обсерватория с куполом", BuildCategory::Tower, BuildStyle::Steampunk, 15, 15, 18, 11),
+            ("часовая башня", BuildCategory::Tower, BuildStyle::Gothic, 13, 13, 18, 10),
+            ("японский замок тэнсю", BuildCategory::Castle, BuildStyle::Japanese, 17, 17, 20, 10),
+            ("дом на дереве", BuildCategory::House, BuildStyle::Cottage, 17, 17, 18, 9),
+            ("небоскреб", BuildCategory::House, BuildStyle::Modern, 15, 15, 22, 16),
+        ];
+
+        for &(desc, cat, style, w, d, h, min_upper_y) in landmarks {
+            let req = BuildRequest {
+                dimension: "minecraft:overworld".into(),
+                origin_x: 0,
+                origin_y: 64,
+                origin_z: 0,
+                width: w,
+                depth: d,
+                height: h,
+                category: cat,
+                style,
+                facing: CardinalFacing::South,
+                noise_level: NoiseLevel::Balanced,
+                seed: 7403,
+                description: desc.into(),
+                adapt_terrain: false,
+                air_only: false,
+                wear_pct: 0,
+                overgrowth_pct: 0,
+                biome_hint: String::new(),
+                palette: MaterialPalette::preset_for_style(style),
+                living_decor: true,
+                spawn_npcs: false,
+                blend_radius: 0,
+            };
+            let bp = generate_blueprint(&req, None);
+            let reach = bfs_reachable(&bp, &seed_from_door_and_rim(&bp));
+            let max_y = reach.iter().map(|p| p[1]).max().unwrap_or(0);
+            assert!(
+                max_y >= min_upper_y,
+                "Landmark '{desc}' upper floor unreachable: max reachable y={max_y}, expected >= {min_upper_y}"
+            );
+            for (&dpos, dblk) in &bp.blocks {
+                if dblk.block_id.ends_with("_door")
+                    && !dblk.block_id.ends_with("_trapdoor")
+                    && dblk.props.iter().any(|&(k, v)| k == "half" && v == "lower")
+                {
+                    assert!(
+                        reach.contains(&dpos),
+                        "Landmark '{desc}' door at {dpos:?} ({}) is unreachable!",
+                        dblk.block_id
+                    );
+                }
+            }
+        }
+    }
 }

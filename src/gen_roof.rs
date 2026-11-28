@@ -1811,6 +1811,26 @@ fn build_lighthouse_lantern(
         );
         max_y += 1;
     }
+    // Hatch opening connecting top interior tower level up onto the lighthouse observation gallery deck.
+    if roof_base_y >= 5 {
+        let lad_v = (cv - 2).max(b_v0 + 1);
+        if is_fp(grid, roof_fp, cu, lad_v) && (lad_v - cv).abs() >= 2 {
+            let start_y = (roof_base_y - 4).max(2);
+            for y in start_y..=roof_base_y {
+                set_uv(
+                    blocks,
+                    grid,
+                    cu,
+                    y,
+                    lad_v,
+                    PlannedBlock::with_props("minecraft:ladder", vec![("facing", grid.dir_front())]),
+                );
+            }
+            for cy in (roof_base_y + 1)..=(roof_base_y + 2).min(i32::from(height) - 1) {
+                set_uv(blocks, grid, cu, cy, lad_v, PlannedBlock::simple("minecraft:air"));
+            }
+        }
+    }
     max_y
 }
 

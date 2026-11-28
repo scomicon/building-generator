@@ -1165,6 +1165,17 @@ fn generate_observatory(
             PlannedBlock::with_props("minecraft:ladder", vec![("facing", grid.dir_left())]),
         );
     }
+    for cy in (drum_top + 1)..=(drum_top + 2).min(h - 1) {
+        set_uv(&mut blocks, grid, cu - 2, cy, cv, PlannedBlock::simple("minecraft:air"));
+    }
+    // Carve open dome archways onto the upper observation balcony deck!
+    for (du, dv) in [(0, radius), (0, -radius), (-radius, 0)] {
+        if grid.in_bounds(cu + du, cv + dv) {
+            for cy in (drum_top + 1)..=(drum_top + 2).min(h - 1) {
+                set_uv(&mut blocks, grid, cu + du, cy, cv + dv, PlannedBlock::simple("minecraft:air"));
+            }
+        }
+    }
 
     // Door at front perimeter (`v = cv + radius`).
     let door_pos = Some(place_door_stack(&mut blocks, grid, pal, cu, 2, cv + radius));
@@ -1358,6 +1369,11 @@ fn generate_clock_tower(
             cv - 1,
             PlannedBlock::with_props("minecraft:ladder", vec![("facing", grid.dir_back())]),
         );
+    }
+    for fy in [shaft_top, clock_top] {
+        for cy in (fy + 1)..=(fy + 2).min(h - 1) {
+            set_uv(&mut blocks, grid, cu, cy, cv - 1, PlannedBlock::simple("minecraft:air"));
+        }
     }
     let door_pos = Some(place_door_stack(&mut blocks, grid, pal, cu, 2, cv + r));
     finish_landmark(req, spec, grid, height, blocks, noise, door_pos)
@@ -2007,7 +2023,7 @@ fn generate_japanese_castle(
     }
 
     // Central ladder access + entrance stairs up Ishigaki plinth!
-    for y in 2..cap_top {
+    for y in (plinth_h + 1)..cap_top {
         set_uv(&mut blocks, grid, cu, y, cv, make_frame_block_at(pal, "y", seed, cu, y, cv));
         set_uv(
             &mut blocks,
@@ -2028,6 +2044,13 @@ fn generate_japanese_castle(
             sv,
             pick_stair(pal, MaterialPalette::SLOT_FOUNDATION, seed, cu, y, sv, grid.dir_back(), "bottom"),
         );
+        for cy in (y + 1)..=(y + 3).min(h - 1) {
+            set_uv(&mut blocks, grid, cu, cy, sv, PlannedBlock::simple("minecraft:air"));
+        }
+    }
+    for cy in (plinth_h + 1)..=(plinth_h + 2).min(h - 1) {
+        set_uv(&mut blocks, grid, cu, cy, (cv + first_r + 1).min(grid.d - 1), PlannedBlock::simple("minecraft:air"));
+        set_uv(&mut blocks, grid, cu, cy, cv + first_r - 1, PlannedBlock::simple("minecraft:air"));
     }
     let door_pos = Some(place_door_stack(&mut blocks, grid, pal, cu, plinth_h + 1, cv + first_r));
     finish_landmark(req, spec, grid, height, blocks, noise, door_pos)
@@ -2173,40 +2196,35 @@ fn generate_treehouse(
         }
     }
 
-    // Spiral Wooden Staircase wrapping up the trunk to the main elevated deck!
-    let dirs = [(1, 0), (0, 1), (-1, 0), (0, -1)];
-    for y in 1..=platform_y {
-        let dir = dirs[(y as usize) % 4];
-        let su = cu + dir.0 * 2;
-        let sv = cv + dir.1 * 2;
-        if grid.in_bounds(su, sv) {
-            set_uv(
-                &mut blocks,
-                grid,
-                su,
-                y,
-                sv,
-                make_slab(&pal.pick(MaterialPalette::SLOT_FLOOR, seed, su, y, sv), "bottom"),
-            );
-            set_uv(&mut blocks, grid, su, y, sv, PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR, seed, su, y, sv)));
+    // Continuous elevated treehouse deck bridge linking top of spiral stair to both cabin doorways!
+    for v in (cv - 2)..=(cv + 2) {
+        for u in (cu - 2)..=(cu + 2) {
+            let d = (u - cu).abs().max((v - cv).abs());
+            if d == 2 && grid.in_bounds(u, v) {
+                set_uv(&mut blocks, grid, u, platform_y, v, PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR, seed, u, platform_y, v)));
+            }
         }
     }
 
-    // Two Elevated Branch-Supported Treehouse Cabins linked by a Hanging Plank Skybridge!
+    // Two Elevated Branch-Supported Treehouse Cabins linked to the trunk deck!
     let c_off = ((grid.w - 8) / 4).clamp(2, 4);
     let cabin_centers = [((cu - c_off).max(3), cv - 1, 2), ((cu + c_off).min(grid.w - 4), cv + 1, 2)];
     for &(cx, cz, cr) in &cabin_centers {
-        // Horizontal wooden branch supporting platform back to main trunk.
         for u in cx.min(cu)..=cx.max(cu) {
+            set_uv(&mut blocks, grid, u, platform_y, cz, PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR, seed, u, platform_y, cz)));
             set_uv(&mut blocks, grid, u, platform_y - 1, cz, make_beam_block_at(pal, "x", seed, u, platform_y - 1, cz));
+            set_uv(&mut blocks, grid, u, platform_y + 1, cz, PlannedBlock::simple("minecraft:air"));
+            set_uv(&mut blocks, grid, u, platform_y + 2, cz, PlannedBlock::simple("minecraft:air"));
         }
         let cab_top = (platform_y + 3).min(h - 3);
         for v in (cz - cr)..=(cz + cr) {
             for u in (cx - cr)..=(cx + cr) {
                 set_uv(&mut blocks, grid, u, platform_y, v, PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR, seed, u, platform_y, v)));
                 let wall = u == cx - cr || u == cx + cr || v == cz - cr || v == cz + cr;
+                let deck_door = (u == cx && (v == cz + cr || v == cz - cr))
+                    || (v == cz && (u == cx - cr || u == cx + cr));
                 for y in (platform_y + 1)..=cab_top {
-                    if wall && !(u == cx && v == cz + cr && y <= platform_y + 2) {
+                    if wall && !(deck_door && y <= platform_y + 2) {
                         let win = y == platform_y + 2 && (u == cx || v == cz);
                         let blk = if win {
                             pal.pick(MaterialPalette::SLOT_WINDOW, seed, u, y, v)
@@ -2214,6 +2232,8 @@ fn generate_treehouse(
                             pal.pick(MaterialPalette::SLOT_WALL, seed, u, y, v)
                         };
                         set_uv(&mut blocks, grid, u, y, v, PlannedBlock::simple(blk));
+                    } else if !wall || (deck_door && y <= platform_y + 2) {
+                        set_uv(&mut blocks, grid, u, y, v, PlannedBlock::simple("minecraft:air"));
                     }
                 }
                 set_uv(&mut blocks, grid, u, cab_top + 1, v, make_slab(&pal.pick(MaterialPalette::SLOT_ROOF, seed, u, cab_top + 1, v), "bottom"));
@@ -2221,6 +2241,60 @@ fn generate_treehouse(
         }
         set_uv(&mut blocks, grid, cx, platform_y + 1, cz - 1, PlannedBlock::simple("minecraft:bookshelf"));
         set_uv(&mut blocks, grid, cx, cab_top, cz, make_light(pal.pick(MaterialPalette::SLOT_LIGHT, seed, cx, cab_top, cz), true));
+    }
+
+    // Continuous Spiral Wooden Staircase wrapping cleanly around the trunk up to `platform_y` (carves hatch cleanly through deck)!
+    let wrap_ring: [(i32, i32); 16] = [
+        (2, 0),
+        (2, 1),
+        (2, 2),
+        (1, 2),
+        (0, 2),
+        (-1, 2),
+        (-2, 2),
+        (-2, 1),
+        (-2, 0),
+        (-2, -1),
+        (-2, -2),
+        (-1, -2),
+        (0, -2),
+        (1, -2),
+        (2, -2),
+        (2, -1),
+    ];
+    for step in 0..=(platform_y - 1).max(1) {
+        let y = 1 + step;
+        let (du, dv) = wrap_ring[(step as usize) % wrap_ring.len()];
+        let su = cu + du;
+        let sv = cv + dv;
+        if grid.in_bounds(su, sv) {
+            if y >= 2 {
+                set_uv(
+                    &mut blocks,
+                    grid,
+                    su,
+                    y - 1,
+                    sv,
+                    make_beam_block_at(pal, "y", seed, su, y - 1, sv),
+                );
+            }
+            set_uv(
+                &mut blocks,
+                grid,
+                su,
+                y,
+                sv,
+                PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR, seed, su, y, sv)),
+            );
+            let clear_top = if y >= platform_y - 3 {
+                (y + 3).max(platform_y + 2).min(h - 2)
+            } else {
+                (y + 3).min(platform_y + 2)
+            };
+            for cy in (y + 1)..=clear_top {
+                set_uv(&mut blocks, grid, su, cy, sv, PlannedBlock::simple("minecraft:air"));
+            }
+        }
     }
 
     // Lush Multi-Sphere Canopy Crown (`persistent=true` leaves)!

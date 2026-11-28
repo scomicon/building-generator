@@ -64,9 +64,12 @@ pub(crate) fn generate_walled_bailey_castle(
         }
     }
 
-    // 4 Corner Bastion Watch Towers taller than curtain wall.
+    // 4 Corner Bastion Watch Towers taller than curtain wall with connected wall-walk passages & ladders.
     let tow_top = (wall_h + 4).min(h - 3);
     for &(tu, tv) in &[(u0 + 1, v0 + 1), (u1 - 1, v0 + 1), (u0 + 1, v1 - 1), (u1 - 1, v1 - 1)] {
+        let dir_u = if tu < cu { 1 } else { -1 };
+        let dir_v = if tv < cz_or_cv(&grid, cv) { 1 } else { -1 };
+        let _ = dir_v;
         for dv in -1..=1 {
             for du in -1..=1 {
                 let u = tu + du;
@@ -84,6 +87,36 @@ pub(crate) fn generate_walled_bailey_castle(
                 }
             }
         }
+        // Open arched walk-through between curtain wall catwalk & corner watchtower + interior ladder to tower roof.
+        let door_u = tu + dir_u;
+        for cy in (wall_h + 1)..=(wall_h + 2) {
+            set_uv(&mut blocks, grid, door_u, cy, tv, PlannedBlock::simple("minecraft:air"));
+        }
+        set_uv(&mut blocks, grid, door_u, wall_h, tv, PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR, seed, door_u, wall_h, tv)));
+        for y in (wall_h + 1)..=tow_top {
+            set_uv(&mut blocks, grid, tu - dir_u, y, tv, PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FOUNDATION, seed, tu - dir_u, y, tv)));
+            set_uv(&mut blocks, grid, tu, y, tv, PlannedBlock::with_props("minecraft:ladder", vec![("facing", grid.uv_to_mc_dir(dir_u, 0))]));
+        }
+        for cy in (tow_top + 1)..=(tow_top + 2).min(h - 1) {
+            set_uv(&mut blocks, grid, tu, cy, tv, PlannedBlock::simple("minecraft:air"));
+        }
+    }
+    // Exterior bailey stone stair rising from courtyard (u0 + 2.. -> wall_h catwalk) beside front curtain wall.
+    if (v1 - v0) >= 8 {
+        let ramp_u = u0 + 2;
+        for step_y in 2..=wall_h {
+            let rv = (v1 - 2 - (wall_h - step_y)).max(v0 + 2);
+            set_uv(&mut blocks, grid, ramp_u, step_y, rv, pick_stair(pal, MaterialPalette::SLOT_FOUNDATION, seed, ramp_u, step_y, rv, grid.dir_back(), "bottom"));
+            for fy in 2..step_y {
+                set_uv(&mut blocks, grid, ramp_u, fy, rv, PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FOUNDATION, seed, ramp_u, fy, rv)));
+            }
+            for cy in (step_y + 1)..=(step_y + 3) {
+                set_uv(&mut blocks, grid, ramp_u, cy, rv, PlannedBlock::simple("minecraft:air"));
+            }
+        }
+        set_uv(&mut blocks, grid, ramp_u, wall_h, v1 - 1, PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR, seed, ramp_u, wall_h, v1 - 1)));
+        set_uv(&mut blocks, grid, ramp_u, wall_h + 1, v1 - 1, PlannedBlock::simple("minecraft:air"));
+        set_uv(&mut blocks, grid, ramp_u, wall_h + 2, v1 - 1, PlannedBlock::simple("minecraft:air"));
     }
 
     // Towering Central Donjon Keep rising cleanly inside the bailey courtyard!
@@ -95,7 +128,8 @@ pub(crate) fn generate_walled_bailey_castle(
             let shell = u == cu - k_hw || u == cu + k_hw || v == cv - k_hd || v == cv + k_hd;
             for y in 2..=keep_top {
                 if shell || y == keep_top || y == (keep_top / 2 + 1) {
-                    let is_win = shell && y % 4 == 0 && (u == cu || v == cv);
+                    let behind_ladder = u == cu && v == cv - k_hd;
+                    let is_win = !behind_ladder && shell && y % 4 == 0 && (u == cu || v == cv);
                     let blk = if is_win {
                         pal.pick(MaterialPalette::SLOT_WINDOW, seed, u, y, v)
                     } else {
@@ -111,12 +145,19 @@ pub(crate) fn generate_walled_bailey_castle(
             }
         }
     }
-    for y in 2..keep_top {
+    for y in 2..=keep_top {
         set_uv(&mut blocks, grid, cu, y, cv - k_hd + 1, PlannedBlock::with_props("minecraft:ladder", vec![("facing", grid.dir_front())]));
+    }
+    for cy in (keep_top + 1)..=(keep_top + 2).min(h - 1) {
+        set_uv(&mut blocks, grid, cu, cy, cv - k_hd + 1, PlannedBlock::simple("minecraft:air"));
     }
 
     let door_pos = Some(place_door_stack(&mut blocks, grid, pal, cu, 2, cv + k_hd));
     finish_landmark(req, spec, grid, height, blocks, noise, door_pos)
+}
+
+fn cz_or_cv(_grid: &LocalGrid, cv: i32) -> i32 {
+    cv
 }
 
 /// 10. Monumental City Gatehouse / Barbican & Curtain Wall Section with Portcullis & Machicolations.
@@ -172,7 +213,7 @@ pub(crate) fn generate_city_gatehouse(
         }
     }
 
-    // Twin Heavy Projecting Drum Gatehouse Towers!
+    // Twin Heavy Projecting Drum Gatehouse Towers with accessible spiral-shaft ladders & wall-walk passages!
     let t_off = (gate_hw + 2).min((u1 - cu - 1).max(gate_hw + 1));
     for tc in [cu - t_off, cu + t_off] {
         for v in (cv - wall_d - 1).max(1)..=(cv + wall_d + 1).min(grid.d - 2) {
@@ -190,6 +231,24 @@ pub(crate) fn generate_city_gatehouse(
                         set_uv(&mut blocks, grid, u, tower_top + 1, v, PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_TRIM_WALL, seed, u, tower_top + 1, v)));
                     }
                 }
+            }
+        }
+        // Entrance doorway from central gatehouse tunnel into each drum tower + ladder up to battlements.
+        let gate_side_u = if tc < cu { tc + 1 } else { tc - 1 };
+        let outer_side_u = if tc < cu { tc - 1 } else { tc + 1 };
+        for cy in 2..=3 {
+            set_uv(&mut blocks, grid, gate_side_u, cy, cv, PlannedBlock::simple("minecraft:air"));
+        }
+        for cy in (wall_h + 1)..=(wall_h + 2) {
+            set_uv(&mut blocks, grid, outer_side_u, cy, cv, PlannedBlock::simple("minecraft:air"));
+        }
+        if grid.in_bounds(tc, cv - 1) {
+            for y in 2..=tower_top {
+                set_uv(&mut blocks, grid, tc, y, cv - 1, PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_WALL, seed, tc, y, cv - 1)));
+                set_uv(&mut blocks, grid, tc, y, cv, PlannedBlock::with_props("minecraft:ladder", vec![("facing", grid.dir_front())]));
+            }
+            for cy in (tower_top + 1)..=(tower_top + 2).min(h - 1) {
+                set_uv(&mut blocks, grid, tc, cy, cv, PlannedBlock::simple("minecraft:air"));
             }
         }
     }

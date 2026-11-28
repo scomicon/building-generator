@@ -90,6 +90,25 @@ pub(crate) fn generate_town_hall(
         }
     }
     set_uv(&mut blocks, grid, cu, 3, v0 + 2, PlannedBlock::simple("minecraft:lectern"));
+    // Interior grand stairs from ground plinth (y=2 floor -> first step y=3) to 2nd floor gallery (y=7) when present.
+    if wall_top >= 9 && (u1 - u0) >= 8 && (v1 - v0) >= 8 {
+        let su = u0 + 2;
+        let sv_start = (v1 - 2).min(v0 + 7);
+        for s in 0..5 {
+            let sv = (sv_start - s).max(v0 + 2);
+            let sy = 3 + s;
+            for cy in (sy + 1)..=(sy + 3).min(wall_top) {
+                set_uv(&mut blocks, grid, su, cy, sv, PlannedBlock::simple("minecraft:air"));
+            }
+            if s < 4 {
+                set_uv(&mut blocks, grid, su, sy, sv, pick_stair(pal, MaterialPalette::SLOT_STAIR_BLOCK, seed, su, sy, sv, grid.dir_back(), "bottom"));
+            } else {
+                set_uv(&mut blocks, grid, su, 7, sv, PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR_UPPER, seed, su, 7, sv)));
+            }
+        }
+        set_uv(&mut blocks, grid, su, 8, (sv_start - 4).max(v0 + 2), PlannedBlock::simple("minecraft:air"));
+        set_uv(&mut blocks, grid, su, 9, (sv_start - 4).max(v0 + 2), PlannedBlock::simple("minecraft:air"));
+    }
     let door_pos = Some(place_door_stack(&mut blocks, grid, pal, cu, 3, v1));
     finish_landmark(req, spec, grid, height, blocks, noise, door_pos)
 }
@@ -163,6 +182,35 @@ pub(crate) fn generate_opera_house(
         for v in (stage_v + 1)..=(v1 - 2) {
             for u in [u0 + 1, u1 - 1] {
                 set_uv(&mut blocks, grid, u, 5, v, PlannedBlock::simple("minecraft:red_wool"));
+            }
+        }
+        // Rear foyer stairs / wall ladders rising from ground level up to both side box balconies (`y = 5`).
+        let sv_balc = (v1 - 1).max(stage_v + 2);
+        if (u0 + 4) < cu && (u1 - 4) > cu {
+            for (side_u, dir_in, face_stair) in [
+                (u0 + 1, 1, grid.dir_left()),
+                (u1 - 1, -1, grid.dir_right()),
+            ] {
+                for s in 0..4 {
+                    let su = side_u + dir_in * (3 - s);
+                    let sy = 2 + s;
+                    set_uv(&mut blocks, grid, su, sy, sv_balc, pick_stair(pal, MaterialPalette::SLOT_STAIR_BLOCK, seed, su, sy, sv_balc, face_stair, "bottom"));
+                    for cy in (sy + 1)..=(sy + 3).min(wall_top) {
+                        set_uv(&mut blocks, grid, su, cy, sv_balc, PlannedBlock::simple("minecraft:air"));
+                    }
+                }
+                set_uv(&mut blocks, grid, side_u, 5, sv_balc, PlannedBlock::simple("minecraft:red_wool"));
+                set_uv(&mut blocks, grid, side_u, 6, sv_balc, PlannedBlock::simple("minecraft:air"));
+                set_uv(&mut blocks, grid, side_u, 7, sv_balc, PlannedBlock::simple("minecraft:air"));
+            }
+        } else {
+            for lu in [u0 + 1, u1 - 1] {
+                for ly in 2..=5 {
+                    set_uv(&mut blocks, grid, lu, ly, sv_balc, PlannedBlock::with_props("minecraft:ladder", vec![("facing", grid.dir_back())]));
+                }
+                for cy in 6..=7.min(wall_top) {
+                    set_uv(&mut blocks, grid, lu, cy, sv_balc, PlannedBlock::simple("minecraft:air"));
+                }
             }
         }
     }
@@ -632,14 +680,21 @@ pub(crate) fn generate_train_station(
         }
     }
 
-    // Brick Front Station Lobby + Clock Tower above entry.
+    // Brick Front Station Lobby + Open Trackside Platform Passage + Clock Tower above entry.
     for y in 2..=lobby_top {
         for v in lobby_v0..=v1 {
             for u in u0..=u1 {
                 let shell = u == u0 || u == u1 || v == lobby_v0 || v == v1;
                 if shell {
-                    let is_win = y == 4 && ((u - u0) % 3 != 0);
-                    let blk = if is_win { "minecraft:glass" } else { "minecraft:bricks" };
+                    let track_arch = v == lobby_v0 && (u - cu).abs() <= 1 && y <= 4;
+                    let is_win = !track_arch && y == 4 && ((u - u0) % 3 != 0);
+                    let blk = if track_arch {
+                        "minecraft:air"
+                    } else if is_win {
+                        "minecraft:glass"
+                    } else {
+                        "minecraft:bricks"
+                    };
                     set_uv(&mut blocks, grid, u, y, v, PlannedBlock::simple(blk));
                 }
             }
@@ -689,6 +744,11 @@ pub(crate) fn generate_airship_dock(
     for y in 2..=deck_y {
         set_uv(&mut blocks, grid, cu, y, tower_v - 1, PlannedBlock::with_props("minecraft:ladder", vec![("facing", grid.dir_front())]));
     }
+    // Open walk-through doorway out of the mooring tower deck onto the Sky-Gangway!
+    for y in (deck_y + 1)..=(deck_y + 2).min(tower_top - 1) {
+        set_uv(&mut blocks, grid, cu, y, tower_v - 2, PlannedBlock::simple("minecraft:air"));
+        set_uv(&mut blocks, grid, cu, y, tower_v - 1, PlannedBlock::simple("minecraft:air"));
+    }
 
     // Mooring Sky-Gangway connecting Tower to Dirigible Gondola!
     let ship_cv = crate::gen_common::clamp_i32(grid.d / 3, 4, (tower_v - 5).max(2));
@@ -707,7 +767,8 @@ pub(crate) fn generate_airship_dock(
     for v in gond_v0..=gond_v1 {
         for u in (cu - 1)..=(cu + 1) {
             set_uv(&mut blocks, grid, u, deck_y, v, PlannedBlock::simple("minecraft:dark_oak_planks"));
-            if u == cu - 1 || u == cu + 1 || v == gond_v0 || v == gond_v1 {
+            let is_boarding_gate = v == gond_v1 && u == cu;
+            if (u == cu - 1 || u == cu + 1 || v == gond_v0 || v == gond_v1) && !is_boarding_gate {
                 set_uv(&mut blocks, grid, u, deck_y + 1, v, PlannedBlock::simple("minecraft:spruce_fence"));
             }
         }

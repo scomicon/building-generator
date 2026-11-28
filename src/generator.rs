@@ -88,9 +88,9 @@ fn build_footprint(
         || (spec.porch && spec.style == BuildStyle::Classical && grid.d >= 11)
     {
         4
-    } else if spec.porch && grid.d >= 11 {
+    } else if (spec.porch || front_slopes_down) && grid.d >= 11 {
         3
-    } else if spec.porch && grid.d >= 9 {
+    } else if (spec.porch || front_slopes_down) && grid.d >= 9 {
         2
     } else if grid.d >= 9 {
         1
@@ -527,6 +527,8 @@ fn compute_stepped_wing_masks(
 }
 
 /// Crowns a stepped 1st-story side wing with an upper balcony garden terrace or a tucked wing roof.
+/// Returns `(upper_door_clearance_uv, terrace_door_pos_list)` where each entry in the second tuple element
+/// records `(door_u, lower_roof_y, door_v, in_u, in_v, out_u, out_v)` for doorway walkability enforcement.
 #[allow(clippy::too_many_arguments)]
 fn build_stepped_wing_top(
     blocks: &mut BTreeMap<[i32; 3], PlannedBlock>,
@@ -540,7 +542,7 @@ fn build_stepped_wing_top(
     pal: &MaterialPalette,
     seed: u64,
     height: u16,
-) {
+) -> (Vec<(i32, i32)>, Vec<(i32, i32, i32, i32, i32, i32, i32)>) {
     let lower_roof_y = i32::from(spec.foundation_height) + i32::from(spec.floor_height);
     let lower_only: Vec<bool> = (0..fp.len()).map(|i| fp[i] && !tall_fp[i]).collect();
 
@@ -550,10 +552,12 @@ fn build_stepped_wing_top(
         } else {
             build_wing_sloped_roof(blocks, grid, &lower_only, tall_fp, pal, seed, lower_roof_y, height);
         }
-        return;
+        return (Vec::new(), Vec::new());
     }
 
     let mut door_done = false;
+    let mut upper_uv = Vec::new();
+    let mut door_records = Vec::new();
     let mut planter_slots = 0usize;
     let mid_v = grid.d / 2;
 
@@ -580,46 +584,73 @@ fn build_stepped_wing_top(
                 && lower_roof_y + 3 < i32::from(height)
             {
                 let tall_u = if shared_left { u - 1 } else { u + 1 };
-                let face_out = if shared_left {
-                    grid.dir_right()
-                } else {
-                    grid.dir_left()
-                };
-                let terrace_door = pal.pick(MaterialPalette::SLOT_DOOR, seed, tall_u, lower_roof_y + 1, v);
-                set_uv(
-                    blocks,
-                    grid,
-                    tall_u,
-                    lower_roof_y + 1,
-                    v,
-                    PlannedBlock::with_props(
-                        terrace_door.clone(),
-                        vec![
-                            ("facing", face_out),
-                            ("half", "lower"),
-                            ("hinge", "left"),
-                            ("open", "false"),
-                        ],
-                    ),
-                );
-                set_uv(
-                    blocks,
-                    grid,
-                    tall_u,
-                    lower_roof_y + 2,
-                    v,
-                    PlannedBlock::with_props(
-                        terrace_door,
-                        vec![
-                            ("facing", face_out),
-                            ("half", "upper"),
-                            ("hinge", "left"),
-                            ("open", "false"),
-                        ],
-                    ),
-                );
-                door_done = true;
-                continue;
+                let in_u = if shared_left { tall_u - 1 } else { tall_u + 1 };
+                if is_fp(grid, tall_fp, tall_u, v) && is_fp(grid, roof_fp, in_u, v) {
+                    let face_out = if shared_left {
+                        grid.dir_right()
+                    } else {
+                        grid.dir_left()
+                    };
+                    let terrace_door = pal.pick(MaterialPalette::SLOT_DOOR, seed, tall_u, lower_roof_y + 1, v);
+                    set_uv(
+                        blocks,
+                        grid,
+                        tall_u,
+                        lower_roof_y,
+                        v,
+                        PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR_UPPER, seed, tall_u, lower_roof_y, v)),
+                    );
+                    set_uv(
+                        blocks,
+                        grid,
+                        in_u,
+                        lower_roof_y,
+                        v,
+                        PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR_UPPER, seed, in_u, lower_roof_y, v)),
+                    );
+                    set_uv(
+                        blocks,
+                        grid,
+                        tall_u,
+                        lower_roof_y + 1,
+                        v,
+                        PlannedBlock::with_props(
+                            terrace_door.clone(),
+                            vec![
+                                ("facing", face_out),
+                                ("half", "lower"),
+                                ("hinge", "left"),
+                                ("open", "false"),
+                            ],
+                        ),
+                    );
+                    set_uv(
+                        blocks,
+                        grid,
+                        tall_u,
+                        lower_roof_y + 2,
+                        v,
+                        PlannedBlock::with_props(
+                            terrace_door,
+                            vec![
+                                ("facing", face_out),
+                                ("half", "upper"),
+                                ("hinge", "left"),
+                                ("open", "false"),
+                            ],
+                        ),
+                    );
+                    for cy in (lower_roof_y + 1)..=(lower_roof_y + 2) {
+                        set_uv(blocks, grid, u, cy, v, PlannedBlock::simple("minecraft:air"));
+                        set_uv(blocks, grid, in_u, cy, v, PlannedBlock::simple("minecraft:air"));
+                    }
+                    upper_uv.push((tall_u, v));
+                    upper_uv.push((u, v));
+                    upper_uv.push((in_u, v));
+                    door_records.push((tall_u, lower_roof_y, v, in_u, v, u, v));
+                    door_done = true;
+                    continue;
+                }
             }
 
             let adj_out_n = !is_fp(grid, fp, u, v - 1);
@@ -701,6 +732,7 @@ fn build_stepped_wing_top(
             }
         }
     }
+    (upper_uv, door_records)
 }
 
 fn resolve_wall_gradient(
@@ -1204,6 +1236,7 @@ fn build_corner_turret(
     roof_fp: &[bool],
     bounds: [i32; 4],
     best_door: Option<(i32, i32)>,
+    upper_doors_uv: &[(i32, i32)],
     stairwell_uv: &mut Vec<(i32, i32)>,
     stair_headroom: &mut Vec<(i32, i32, i32)>,
     spec: &BlueprintSpec,
@@ -1245,6 +1278,9 @@ fn build_corner_turret(
             .filter(|&(tu, tv)| {
                 is_fp(grid, fp, tu, tv)
                     && best_door.is_none_or(|(du, dv)| (tu - du).abs() + (tv - dv).abs() > rad + 3)
+                    && !upper_doors_uv
+                        .iter()
+                        .any(|&(udu, udv)| (tu - udu).abs() + (tv - udv).abs() <= rad + 2)
                     && !stairwell_uv
                         .iter()
                         .any(|&(su, sv)| (su - tu).abs() <= rad + 1 && (sv - tv).abs() <= rad + 1)
@@ -1257,6 +1293,9 @@ fn build_corner_turret(
             .find(|&(tu, tv)| {
                 is_fp(grid, fp, tu, tv)
                     && best_door.is_none_or(|(du, dv)| (tu - du).abs() + (tv - dv).abs() > rad + 3)
+                    && !upper_doors_uv
+                        .iter()
+                        .any(|&(udu, udv)| (tu - udu).abs() + (tv - udv).abs() <= rad + 2)
                     && !stairwell_uv
                         .iter()
                         .any(|&(su, sv)| (su - tu).abs() <= rad + 1 && (sv - tv).abs() <= rad + 1)
@@ -2872,22 +2911,25 @@ fn generate_standard_structure(
         }
     }
 
-    if let Some((ref tall_fp, terrace_on_lower)) = stepped_wing_opt {
-        let cross_gable = rng.next_f64() < 0.50;
-        build_stepped_wing_top(
-            &mut blocks,
-            grid,
-            &fp,
-            tall_fp,
-            roof_fp,
-            terrace_on_lower,
-            cross_gable,
-            &spec,
-            pal,
-            seed,
-            height,
-        );
-    }
+    let (mut upper_doors_uv, mut upper_door_records) =
+        if let Some((ref tall_fp, terrace_on_lower)) = stepped_wing_opt {
+            let cross_gable = rng.next_f64() < 0.50;
+            build_stepped_wing_top(
+                &mut blocks,
+                grid,
+                &fp,
+                tall_fp,
+                roof_fp,
+                terrace_on_lower,
+                cross_gable,
+                &spec,
+                pal,
+                seed,
+                height,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
 
     // First-floor horizontal waist eave skirt (`mokoshi`) below upper stories.
     build_first_floor_mokoshi_skirt(
@@ -2935,8 +2977,10 @@ fn generate_standard_structure(
         &mut blocks,
         grid,
         tall_fp_ref,
+        roof_fp,
         tall_bounds,
         best_door,
+        &upper_doors_uv,
         &spec,
         pal,
         seed,
@@ -2945,7 +2989,7 @@ fn generate_standard_structure(
     );
 
     // 6. Windows, Shutters, Flower Boxes, Bay Windows & Supported Balcony.
-    build_windows_and_balcony(
+    let balc_uv = build_windows_and_balcony(
         &mut blocks,
         grid,
         &fp,
@@ -2958,6 +3002,24 @@ fn generate_standard_structure(
         noise,
         &mut rng,
     );
+    if !balc_uv.is_empty() {
+        let balc_y = i32::from(spec.foundation_height) + i32::from(spec.floor_height);
+        // balc_uv stores [wall_uv, interior_uv, exterior_uv].
+        if balc_uv.len() >= 3 {
+            upper_door_records.push((
+                balc_uv[0].0,
+                balc_y,
+                balc_uv[0].1,
+                balc_uv[1].0,
+                balc_uv[1].1,
+                balc_uv[2].0,
+                balc_uv[2].1,
+            ));
+        }
+        upper_doors_uv.extend(balc_uv);
+    }
+    let mut reserved_for_features = stairwell_uv.clone();
+    reserved_for_features.extend_from_slice(&upper_doors_uv);
     build_bay_windows(
         &mut blocks,
         grid,
@@ -2965,7 +3027,7 @@ fn generate_standard_structure(
         roof_fp,
         roof_bounds,
         best_door,
-        &stairwell_uv,
+        &reserved_for_features,
         &spec,
         pal,
         seed,
@@ -2994,6 +3056,7 @@ fn generate_standard_structure(
         roof_fp,
         tall_bounds,
         best_door,
+        &upper_doors_uv,
         &mut stairwell_uv,
         &mut stair_headroom,
         &spec,
@@ -3008,13 +3071,15 @@ fn generate_standard_structure(
     );
 
     // 9. Fireplace Hearth & Chimney Stack.
+    let mut chimney_reserved = stairwell_uv.clone();
+    chimney_reserved.extend_from_slice(&upper_doors_uv);
     let chimney_uv = build_fireplace_and_chimney(
         &mut blocks,
         grid,
         tall_fp_ref,
         tall_bounds,
         best_door,
-        &stairwell_uv,
+        &chimney_reserved,
         &spec,
         pal,
         seed,
@@ -3032,6 +3097,7 @@ fn generate_standard_structure(
         bounds,
         best_door,
         &stairwell_uv,
+        &upper_doors_uv,
         chimney_uv,
         &spec,
         pal,
@@ -3194,6 +3260,29 @@ fn generate_standard_structure(
                 });
             if blocked_by_non_stair {
                 set_uv(&mut blocks, grid, su, cy, sv, PlannedBlock::simple("minecraft:air"));
+            }
+        }
+    }
+
+    // Ensure upper-floor doors (stepped-wing terrace & protruding balcony doors) remain unobstructed on both sides.
+    for &(_door_u, floor_y, _door_v, in_u, in_v, out_u, out_v) in &upper_door_records {
+        for &(cu, cv) in &[(in_u, in_v), (out_u, out_v)] {
+            if grid.in_bounds(cu, cv) {
+                set_uv(
+                    &mut blocks,
+                    grid,
+                    cu,
+                    floor_y,
+                    cv,
+                    PlannedBlock::simple(pal.pick(MaterialPalette::SLOT_FLOOR_UPPER, seed, cu, floor_y, cv)),
+                );
+                for cy in (floor_y + 1)..=(floor_y + 2) {
+                    if let Some(blk) = crate::gen_common::get_uv(&blocks, grid, cu, cy, cv)
+                        && !blk.block_id.ends_with("_door")
+                    {
+                        set_uv(&mut blocks, grid, cu, cy, cv, PlannedBlock::simple("minecraft:air"));
+                    }
+                }
             }
         }
     }

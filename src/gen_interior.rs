@@ -34,6 +34,15 @@ fn bed_id_for_style(style: BuildStyle) -> &'static str {
     }
 }
 
+/// Checks whether `(u, v)` is strictly interior to `mask` (has all 4 cardinal neighbors in `mask`).
+fn is_strict_interior(grid: LocalGrid, mask: &[bool], u: i32, v: i32) -> bool {
+    is_fp(grid, mask, u, v)
+        && is_fp(grid, mask, u - 1, v)
+        && is_fp(grid, mask, u + 1, v)
+        && is_fp(grid, mask, u, v - 1)
+        && is_fp(grid, mask, u, v + 1)
+}
+
 /// Builds walkable straight stairs, spiral tower stairs, upper guardrails, and basement descent.
 /// Returns `(reserved_uv_cells, stair_headroom_columns)` where each `(u, step_top_y, v)` guarantees
 /// at least 3 blocks of unobstructed headroom above `step_top_y`.
@@ -42,8 +51,10 @@ pub(crate) fn build_staircases(
     blocks: &mut BTreeMap<[i32; 3], PlannedBlock>,
     grid: LocalGrid,
     fp: &[bool],
+    upper_fp: &[bool],
     bounds: [i32; 4],
     best_door: Option<(i32, i32)>,
+    upper_doors_uv: &[(i32, i32)],
     spec: &BlueprintSpec,
     pal: &MaterialPalette,
     seed: u64,
@@ -55,6 +66,7 @@ pub(crate) fn build_staircases(
     let mut stair_headroom: Vec<(i32, i32, i32)> = Vec::new();
     let ground_y = i32::from(spec.foundation_height);
     let mut basement_u_opt: Option<i32> = None;
+    let mut basement_uv: BTreeSet<(i32, i32)> = BTreeSet::new();
 
     // Pre-compute straight multi-floor staircase column so compact basement ladder shafts never collide with stair runs.
     let rand_stair_right = rng.next_f64() < 0.5;
@@ -75,13 +87,7 @@ pub(crate) fn build_staircases(
 
     // Optional basement descent: spacious walkable stone staircase on wide houses, ladder shaft on compact plots.
     if spec.basement {
-        let is_inner = |u: i32, v: i32| {
-            is_fp(grid, fp, u, v)
-                && is_fp(grid, fp, u - 1, v)
-                && is_fp(grid, fp, u + 1, v)
-                && is_fp(grid, fp, u, v - 1)
-                && is_fp(grid, fp, u, v + 1)
-        };
+        let is_inner = |u: i32, v: i32| is_strict_interior(grid, fp, u, v);
         let wide_stair = if (b_u1 - b_u0) >= 7 && (b_v1 - b_v0) >= 8 {
             (b_v0 + 2..=b_v1 - 6)
                 .flat_map(|v| (b_u0 + 3..=b_u1 - 3).map(move |u| (u, v)))
@@ -104,6 +110,7 @@ pub(crate) fn build_staircases(
             basement_u_opt = Some(bu);
             // Keep top entry landing `(bu, bv - 1)` spacious & open.
             stairwell_uv.push((bu, bv - 1));
+            basement_uv.insert((bu, bv - 1));
             stair_headroom.push((bu, ground_y, bv - 1));
 
             let max_s = (ground_y + 3).clamp(3, 6);
@@ -117,6 +124,7 @@ pub(crate) fn build_staircases(
                     break;
                 }
                 stairwell_uv.push((bu, sv));
+                basement_uv.insert((bu, sv));
                 stair_headroom.push((bu, step_y, sv));
                 set_uv(blocks, grid, bu, -4, sv, PlannedBlock::simple(pal.foundation.clone()));
                 for cy in (step_y + 1)..=(ground_y + 3) {
@@ -134,6 +142,7 @@ pub(crate) fn build_staircases(
             let landing_v = bv + max_s + 1;
             if is_inner(bu, landing_v) {
                 stairwell_uv.push((bu, landing_v));
+                basement_uv.insert((bu, landing_v));
                 set_uv(blocks, grid, bu, -4, landing_v, PlannedBlock::simple(pal.foundation.clone()));
                 for cy in -3..=0 {
                     set_uv(blocks, grid, bu, cy, landing_v, PlannedBlock::simple("minecraft:air"));
@@ -180,6 +189,8 @@ pub(crate) fn build_staircases(
             if let Some((bu, bv)) = shaft {
                 stairwell_uv.push((bu, bv));
                 stairwell_uv.push((bu, bv + 1));
+                basement_uv.insert((bu, bv));
+                basement_uv.insert((bu, bv + 1));
                 stair_headroom.push((bu, ground_y, bv));
                 stair_headroom.push((bu, ground_y, bv + 1));
                 if is_inner(bu, bv - 1) {
@@ -233,11 +244,26 @@ pub(crate) fn build_staircases(
             (cu - 1, cv, 0, 1),
             (cu, cv + 1, 1, 0),
         ];
-        if ring.iter().all(|&(u, v, _, _)| is_fp(grid, fp, u, v)) {
+        if ring
+            .iter()
+            .all(|&(u, v, _, _)| is_fp(grid, fp, u, v) && is_fp(grid, upper_fp, u, v))
+        {
+            let steps = i32::from(spec.floor_height);
+            // Keep ground-floor entry diagonal `(cu + 1, cv + 1)` open to step onto `s = 0`.
+            let entry_cu = cu + 1;
+            let entry_cv = cv + 1;
+            if is_fp(grid, fp, entry_cu, entry_cv) {
+                stairwell_uv.push((entry_cu, entry_cv));
+                stair_headroom.push((entry_cu, ground_y, entry_cv));
+                set_uv(blocks, grid, entry_cu, ground_y, entry_cv, PlannedBlock::simple(pal.floor.clone()));
+                for clear_y in (ground_y + 1)..=(ground_y + (steps - 1).clamp(2, 3)) {
+                    set_uv(blocks, grid, entry_cu, clear_y, entry_cv, PlannedBlock::simple("minecraft:air"));
+                }
+            }
             for f in 0..(i32::from(spec.floors) - 1) {
-                let floor_y = ground_y + f * i32::from(spec.floor_height);
-                let next_floor_y = floor_y + i32::from(spec.floor_height);
-                for s in 0..i32::from(spec.floor_height) {
+                let floor_y = ground_y + f * steps;
+                let next_floor_y = floor_y + steps;
+                for s in 0..steps {
                     let (su, sv, fdu, fdv) = ring[(s as usize) % 4];
                     let sy = floor_y + 1 + s;
                     stairwell_uv.push((su, sv));
@@ -254,16 +280,26 @@ pub(crate) fn build_staircases(
                     for clear_y in (sy + 1)..=(sy + 3).max(next_floor_y + 2) {
                         set_uv(blocks, grid, su, clear_y, sv, PlannedBlock::simple("minecraft:air"));
                     }
-                    // Open adjacent diagonal turning corner in the 3x3 ring so turns never bump shoulders.
-                    for &(du_c, dv_c) in &[(-1, -1), (-1, 1), (1, -1), (1, 1)] {
-                        let diag_u = cu + du_c;
-                        let diag_v = cv + dv_c;
-                        if (diag_u - su).abs() + (diag_v - sv).abs() == 1 && is_fp(grid, fp, diag_u, diag_v) {
-                            stairwell_uv.push((diag_u, diag_v));
-                            stair_headroom.push((diag_u, floor_y, diag_v));
-                            for clear_y in (floor_y + 1)..=(next_floor_y + 3) {
-                                set_uv(blocks, grid, diag_u, clear_y, diag_v, PlannedBlock::simple("minecraft:air"));
-                            }
+                    // Place flush corner landing at `y = sy` so diagonal turns require at most a 1-block step.
+                    let (nu, nv, _, _) = ring[((s + 1) as usize) % 4];
+                    let diag_u = su + nu - cu;
+                    let diag_v = sv + nv - cv;
+                    if is_fp(grid, fp, diag_u, diag_v) {
+                        stairwell_uv.push((diag_u, diag_v));
+                        set_uv(
+                            blocks,
+                            grid,
+                            diag_u,
+                            sy,
+                            diag_v,
+                            PlannedBlock::simple(pal.floor_upper.clone()),
+                        );
+                        let head_h = if steps <= 3 { 2 } else { 3 };
+                        for clear_y in (sy + 1)..=(sy + head_h) {
+                            set_uv(blocks, grid, diag_u, clear_y, diag_v, PlannedBlock::simple("minecraft:air"));
+                        }
+                        if steps >= 4 {
+                            stair_headroom.push((diag_u, sy, diag_v));
                         }
                     }
                 }
@@ -272,7 +308,9 @@ pub(crate) fn build_staircases(
         }
     }
 
-    // Standard multi-floor straight staircase tucked cleanly under central ridge headroom with guardrails.
+    // Standard multi-floor staircase solver:
+    // Tries preferred straight flight first, parallel switchback flights on multi-story builds,
+    // general orthogonal straight runs across interior cells, and guaranteed wall/pillar ladder fallback.
     let place_stair_right = match (best_door, basement_u_opt) {
         (_, Some(bu)) => bu < (b_u0 + b_u1) / 2,
         (Some((du, _)), None) => du < (b_u0 + b_u1) / 2,
@@ -284,90 +322,215 @@ pub(crate) fn build_staircases(
     } else {
         (b_u0 + margin_in).min(b_u1 - 2)
     };
-    let rail_u = if place_stair_right {
-        stair_u - 1
-    } else {
-        stair_u + 1
-    };
     let stair_v0 = b_v0 + 2;
-    let max_run = (b_v1 - 1 - stair_v0).max(0);
+    let steps = i32::from(spec.floor_height);
+    let mut prev_pit_uv: BTreeSet<(i32, i32)> = BTreeSet::new();
+    let mut last_flight: Option<(i32, i32, i32, i32)> = None; // (start_u, start_v, du, dv)
+
+    let avoids_doors = |u: i32, v: i32, f: i32| -> bool {
+        let ok_ground = f > 0
+            || best_door.is_none_or(|(du, dv)| (u - du).abs() + (v - dv).abs() > 1);
+        let ok_upper = !upper_doors_uv
+            .iter()
+            .any(|&(udu, udv)| (u - udu).abs() + (v - udv).abs() <= 1);
+        ok_ground && ok_upper
+    };
 
     for f in 0..(i32::from(spec.floors) - 1) {
-        let floor_y = ground_y + f * i32::from(spec.floor_height);
-        let next_floor_y = floor_y + i32::from(spec.floor_height);
-        let steps = i32::from(spec.floor_height);
-        if max_run >= steps
-            && (0..=steps).all(|s| is_fp(grid, fp, stair_u, stair_v0 + s))
-            && is_fp(grid, fp, stair_u, stair_v0 - 1)
-        {
-            stairwell_uv.push((stair_u, stair_v0 - 1));
-            stair_headroom.push((stair_u, floor_y, stair_v0 - 1));
+        let floor_y = ground_y + f * steps;
+        let next_floor_y = floor_y + steps;
+        let cur_mask = if f == 0 { fp } else { upper_fp };
+
+        // Candidate list: (start_u, start_v, du, dv)
+        let mut candidates: Vec<(i32, i32, i32, i32)> = Vec::new();
+        if f == 0 {
+            candidates.push((stair_u, stair_v0, 0, 1));
+        } else if let Some((ps_u, ps_v, p_du, p_dv)) = last_flight {
+            // Switchback parallel flight right alongside the previous flight's exit landing.
+            let ortho = if p_du == 0 {
+                let pref = if ps_u <= (b_u0 + b_u1) / 2 { 1 } else { -1 };
+                [(pref, 0), (-pref, 0)]
+            } else {
+                let pref = if ps_v <= (b_v0 + b_v1) / 2 { 1 } else { -1 };
+                [(0, pref), (0, -pref)]
+            };
+            let prev_end_u = ps_u + (steps - 1) * p_du;
+            let prev_end_v = ps_v + (steps - 1) * p_dv;
+            for (ou, ov) in ortho {
+                candidates.push((prev_end_u + ou, prev_end_v + ov, -p_du, -p_dv));
+            }
+        }
+        // Exhaustive orthogonal interior runs (`+v`, `-v`, `+u`, `-u`), ordered from preferred side inward.
+        let mut u_order: Vec<i32> = (b_u0 + 1..b_u1).collect();
+        u_order.sort_by_key(|&u| (u - stair_u).abs());
+        let mut v_order: Vec<i32> = (b_v0 + 1..b_v1).collect();
+        v_order.sort_by_key(|&v| (v - stair_v0).abs());
+        for &u in &u_order {
+            for &v in &v_order {
+                for (du, dv) in [(0, 1), (0, -1), (1, 0), (-1, 0)] {
+                    candidates.push((u, v, du, dv));
+                }
+            }
+        }
+
+        let valid_flight = candidates.into_iter().find(|&(su, sv, du, dv)| {
+            let entry_u = su - du;
+            let entry_v = sv - dv;
+            let top_u = su + (steps - 1) * du;
+            let top_v = sv + (steps - 1) * dv;
+            let exit_u = su + steps * du;
+            let exit_v = sv + steps * dv;
+            if !is_strict_interior(grid, cur_mask, entry_u, entry_v)
+                || !is_strict_interior(grid, upper_fp, exit_u, exit_v)
+                || prev_pit_uv.contains(&(entry_u, entry_v))
+                || basement_uv.contains(&(entry_u, entry_v))
+                || prev_pit_uv.contains(&(exit_u, exit_v))
+                || basement_uv.contains(&(exit_u, exit_v))
+                || !avoids_doors(entry_u, entry_v, f)
+                || !avoids_doors(exit_u, exit_v, f)
+            {
+                return false;
+            }
+            let entry_has_room = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(ou, ov)| {
+                let nu = entry_u + ou;
+                let nv = entry_v + ov;
+                (nu, nv) != (su, sv)
+                    && is_strict_interior(grid, cur_mask, nu, nv)
+                    && !prev_pit_uv.contains(&(nu, nv))
+                    && !basement_uv.contains(&(nu, nv))
+            });
+            let exit_has_room = [(1, 0), (-1, 0), (0, 1), (0, -1)].into_iter().any(|(ou, ov)| {
+                let nu = exit_u + ou;
+                let nv = exit_v + ov;
+                (nu, nv) != (top_u, top_v)
+                    && is_strict_interior(grid, upper_fp, nu, nv)
+                    && !prev_pit_uv.contains(&(nu, nv))
+                    && !basement_uv.contains(&(nu, nv))
+            });
+            if !entry_has_room || !exit_has_room {
+                return false;
+            }
+            (0..steps).all(|s| {
+                let cu = su + s * du;
+                let cv = sv + s * dv;
+                is_strict_interior(grid, cur_mask, cu, cv)
+                    && is_strict_interior(grid, upper_fp, cu, cv)
+                    && !prev_pit_uv.contains(&(cu, cv))
+                    && !basement_uv.contains(&(cu, cv))
+                    && !stairwell_uv.contains(&(cu, cv))
+                    && avoids_doors(cu, cv, f)
+            })
+        });
+
+        if let Some((su, sv, du, dv)) = valid_flight {
+            let entry_u = su - du;
+            let entry_v = sv - dv;
+            let exit_u = su + steps * du;
+            let exit_v = sv + steps * dv;
+            let rail_du = if du == 0 {
+                if su > (b_u0 + b_u1) / 2 { -1 } else { 1 }
+            } else {
+                0
+            };
+            let rail_dv = if dv == 0 {
+                if sv > (b_v0 + b_v1) / 2 { -1 } else { 1 }
+            } else {
+                0
+            };
+            let stair_face = grid.uv_to_mc_dir(du, dv);
+            let back_face = grid.uv_to_mc_dir(-du, -dv);
+
+            stairwell_uv.push((entry_u, entry_v));
+            stair_headroom.push((entry_u, floor_y, entry_v));
+            set_uv(
+                blocks,
+                grid,
+                entry_u,
+                floor_y,
+                entry_v,
+                PlannedBlock::simple(if f == 0 {
+                    pal.floor.clone()
+                } else {
+                    pal.floor_upper.clone()
+                }),
+            );
             for clear_y in (floor_y + 1)..=(floor_y + 3) {
-                set_uv(blocks, grid, stair_u, clear_y, stair_v0 - 1, PlannedBlock::simple("minecraft:air"));
+                set_uv(blocks, grid, entry_u, clear_y, entry_v, PlannedBlock::simple("minecraft:air"));
             }
 
             for s in 0..steps {
-                let sv = stair_v0 + s;
+                let cu = su + s * du;
+                let cv = sv + s * dv;
                 let sy = floor_y + 1 + s;
-                stairwell_uv.push((stair_u, sv));
-                stair_headroom.push((stair_u, sy, sv));
+                stairwell_uv.push((cu, cv));
+                prev_pit_uv.insert((cu, cv));
+                stair_headroom.push((cu, sy, cv));
                 set_uv(
                     blocks,
                     grid,
-                    stair_u,
+                    cu,
                     sy,
-                    sv,
-                    make_stair(&pal.pick_stair(MaterialPalette::SLOT_STAIR_BLOCK, seed, stair_u, sy, sv), grid.dir_front(), "bottom"),
+                    cv,
+                    make_stair(&pal.pick_stair(MaterialPalette::SLOT_STAIR_BLOCK, seed, cu, sy, cv), stair_face, "bottom"),
                 );
-                // Solid inverted stair stringer underneath steps s>=1 prevents thin zigzag gaps & ensures orthogonal support.
                 if s >= 1 && sy - 1 > floor_y {
                     set_uv(
                         blocks,
                         grid,
-                        stair_u,
+                        cu,
                         sy - 1,
-                        sv,
-                        make_stair(&pal.pick_stair(MaterialPalette::SLOT_STAIR_BLOCK, seed, stair_u, sy - 1, sv), grid.dir_back(), "top"),
+                        cv,
+                        make_stair(&pal.pick_stair(MaterialPalette::SLOT_STAIR_BLOCK, seed, cu, sy - 1, cv), back_face, "top"),
                     );
                 }
                 for clear_y in (sy + 1)..=(sy + 3).max(next_floor_y + 2) {
-                    set_uv(blocks, grid, stair_u, clear_y, sv, PlannedBlock::simple("minecraft:air"));
+                    set_uv(blocks, grid, cu, clear_y, cv, PlannedBlock::simple("minecraft:air"));
                 }
+                let ru = cu + rail_du;
+                let rv = cv + rail_dv;
                 if s + 1 < steps
-                    && is_fp(grid, fp, rail_u, sv)
+                    && is_strict_interior(grid, upper_fp, ru, rv)
                     && next_floor_y < roof_base_y
-                    && !is_solid_or_occupied(blocks, grid, rail_u, next_floor_y + 1, sv)
+                    && !stairwell_uv.contains(&(ru, rv))
+                    && !prev_pit_uv.contains(&(ru, rv))
+                    && !upper_doors_uv.contains(&(ru, rv))
+                    && !is_solid_or_occupied(blocks, grid, ru, next_floor_y + 1, rv)
                 {
                     set_uv(
                         blocks,
                         grid,
-                        rail_u,
+                        ru,
                         next_floor_y + 1,
-                        sv,
+                        rv,
                         PlannedBlock::simple(pal.fence.clone()),
                     );
                 }
             }
-            if is_fp(grid, fp, rail_u, stair_v0)
-                && !is_solid_or_occupied(blocks, grid, rail_u, floor_y + 1, stair_v0)
+            let r0_u = su + rail_du;
+            let r0_v = sv + rail_dv;
+            if is_strict_interior(grid, cur_mask, r0_u, r0_v)
+                && !stairwell_uv.contains(&(r0_u, r0_v))
+                && !upper_doors_uv.contains(&(r0_u, r0_v))
+                && best_door.is_none_or(|(d_u, d_v)| (r0_u - d_u).abs() + (r0_v - d_v).abs() > 1)
+                && !is_solid_or_occupied(blocks, grid, r0_u, floor_y + 1, r0_v)
             {
                 set_uv(
                     blocks,
                     grid,
-                    rail_u,
+                    r0_u,
                     floor_y + 1,
-                    stair_v0,
+                    r0_v,
                     PlannedBlock::simple(pal.fence.clone()),
                 );
                 if floor_y + 2 < next_floor_y
-                    && !is_solid_or_occupied(blocks, grid, rail_u, floor_y + 2, stair_v0)
+                    && !is_solid_or_occupied(blocks, grid, r0_u, floor_y + 2, r0_v)
                 {
                     set_uv(
                         blocks,
                         grid,
-                        rail_u,
+                        r0_u,
                         floor_y + 2,
-                        stair_v0,
+                        r0_v,
                         PlannedBlock::with_props(
                             "minecraft:candle",
                             vec![("candles", "1"), ("lit", "true"), ("waterlogged", "false")],
@@ -375,45 +538,133 @@ pub(crate) fn build_staircases(
                     );
                 }
             }
-            let exit_v = stair_v0 + steps;
-            stairwell_uv.push((stair_u, exit_v));
-            set_uv(blocks, grid, stair_u, next_floor_y, exit_v, PlannedBlock::simple(pal.floor.clone()));
-            stair_headroom.push((stair_u, next_floor_y, exit_v));
+
+            stairwell_uv.push((exit_u, exit_v));
+            set_uv(blocks, grid, exit_u, next_floor_y, exit_v, PlannedBlock::simple(pal.floor_upper.clone()));
+            stair_headroom.push((exit_u, next_floor_y, exit_v));
             for clear_y in (next_floor_y + 1)..=(next_floor_y + 3) {
-                set_uv(blocks, grid, stair_u, clear_y, exit_v, PlannedBlock::simple("minecraft:air"));
+                set_uv(blocks, grid, exit_u, clear_y, exit_v, PlannedBlock::simple("minecraft:air"));
             }
-        } else {
-            let ladder_uv = (b_v0 + 1..b_v1)
-                .flat_map(|v| (b_u0 + 1..b_u1).map(move |u| (u, v)))
-                .find(|&(u, v)| {
-                    is_fp(grid, fp, u, v)
-                        && is_fp(grid, fp, u, v + 1)
-                        && is_fp(grid, fp, u, v - 1)
-                        && !is_fp(grid, fp, u, v - 2)
-                        && !stairwell_uv.contains(&(u, v))
-                        && !stairwell_uv.contains(&(u, v + 1))
-                        && best_door.is_none_or(|(du, dv)| (u - du).abs() + (v - dv).abs() > 2)
-                });
-            if let Some((lu, lv)) = ladder_uv {
-                stairwell_uv.push((lu, lv));
-                stairwell_uv.push((lu, lv + 1));
-                stair_headroom.push((lu, next_floor_y, lv));
-                stair_headroom.push((lu, next_floor_y, lv + 1));
-                for ly in (floor_y + 1)..=next_floor_y {
-                    set_uv(
-                        blocks,
-                        grid,
-                        lu,
-                        ly,
-                        lv,
-                        PlannedBlock::with_props("minecraft:ladder", vec![("facing", grid.dir_front())]),
-                    );
+            last_flight = Some((su, sv, du, dv));
+            continue;
+        }
+
+        // Guaranteed Ladder Fallback:
+        // Pass 1: find an interior cell adjacent to a solid perimeter wall (any cardinal side), with open interior exit.
+        // Pass 2: if perimeter is irregular/windowed/doored everywhere, place an interior frame pillar backing a ladder.
+        let mut ladder_choice: Option<(i32, i32, i32, i32, bool)> = None; // (lu, lv, bdu, bdv, needs_pillar)
+        for needs_pillar in [false, true] {
+            if ladder_choice.is_some() {
+                break;
+            }
+            for v in (b_v0 + 1)..b_v1 {
+                if ladder_choice.is_some() {
+                    break;
                 }
-                set_uv(blocks, grid, lu, next_floor_y, lv + 1, PlannedBlock::simple(pal.floor.clone()));
-                for clear_y in (next_floor_y + 1)..=(next_floor_y + 3) {
-                    set_uv(blocks, grid, lu, clear_y, lv, PlannedBlock::simple("minecraft:air"));
-                    set_uv(blocks, grid, lu, clear_y, lv + 1, PlannedBlock::simple("minecraft:air"));
+                for u in (b_u0 + 1)..b_u1 {
+                    if !is_strict_interior(grid, cur_mask, u, v)
+                        || !is_strict_interior(grid, upper_fp, u, v)
+                        || stairwell_uv.contains(&(u, v))
+                        || prev_pit_uv.contains(&(u, v))
+                        || basement_uv.contains(&(u, v))
+                        || !avoids_doors(u, v, f)
+                    {
+                        continue;
+                    }
+                    // Prefer attaching to `-v` rear wall, then sides, then `+v`.
+                    for (bdu, bdv) in [(0, -1), (-1, 0), (1, 0), (0, 1)] {
+                        let bu = u + bdu;
+                        let bv = v + bdv;
+                        let exu = u - bdu;
+                        let exv = v - bdv;
+                        if !is_fp(grid, cur_mask, bu, bv)
+                            || !is_fp(grid, upper_fp, bu, bv)
+                            || !is_strict_interior(grid, cur_mask, exu, exv)
+                            || !is_strict_interior(grid, upper_fp, exu, exv)
+                            || stairwell_uv.contains(&(exu, exv))
+                            || prev_pit_uv.contains(&(exu, exv))
+                            || !avoids_doors(exu, exv, f)
+                        {
+                            continue;
+                        }
+                        if best_door == Some((bu, bv))
+                            || upper_doors_uv.contains(&(bu, bv))
+                        {
+                            continue;
+                        }
+                        let is_perimeter_wall = !is_strict_interior(grid, cur_mask, bu, bv)
+                            && !is_strict_interior(grid, upper_fp, bu, bv);
+                        if (!needs_pillar && is_perimeter_wall)
+                            || (needs_pillar && !prev_pit_uv.contains(&(bu, bv)) && !basement_uv.contains(&(bu, bv)))
+                        {
+                            ladder_choice = Some((u, v, bdu, bdv, needs_pillar));
+                            break;
+                        }
+                    }
+                    if ladder_choice.is_some() {
+                        break;
+                    }
                 }
+            }
+        }
+
+        if let Some((lu, lv, bdu, bdv, _needs_pillar)) = ladder_choice {
+            let bu = lu + bdu;
+            let bv = lv + bdv;
+            let exu = lu - bdu;
+            let exv = lv - bdv;
+            let lad_face = grid.uv_to_mc_dir(-bdu, -bdv);
+            stairwell_uv.push((lu, lv));
+            stairwell_uv.push((exu, exv));
+            stairwell_uv.push((bu, bv));
+            prev_pit_uv.insert((lu, lv));
+            stair_headroom.push((lu, floor_y, lv));
+            stair_headroom.push((lu, next_floor_y, lv));
+            stair_headroom.push((exu, floor_y, exv));
+            stair_headroom.push((exu, next_floor_y, exv));
+            set_uv(
+                blocks,
+                grid,
+                lu,
+                floor_y,
+                lv,
+                PlannedBlock::simple(if f == 0 {
+                    pal.floor.clone()
+                } else {
+                    pal.floor_upper.clone()
+                }),
+            );
+            set_uv(
+                blocks,
+                grid,
+                exu,
+                floor_y,
+                exv,
+                PlannedBlock::simple(if f == 0 {
+                    pal.floor.clone()
+                } else {
+                    pal.floor_upper.clone()
+                }),
+            );
+            // Solid wall/pillar backing behind the entire ladder run so windows never detach the ladder.
+            for ly in (floor_y + 1)..=next_floor_y {
+                set_uv(blocks, grid, bu, ly, bv, make_frame_block_at(pal, "y", seed, bu, ly, bv));
+                set_uv(
+                    blocks,
+                    grid,
+                    lu,
+                    ly,
+                    lv,
+                    PlannedBlock::with_props("minecraft:ladder", vec![("facing", lad_face)]),
+                );
+            }
+            set_uv(blocks, grid, exu, next_floor_y, exv, PlannedBlock::simple(pal.floor_upper.clone()));
+            for clear_y in (floor_y + 1)..=(floor_y + 3) {
+                set_uv(blocks, grid, exu, clear_y, exv, PlannedBlock::simple("minecraft:air"));
+            }
+            for clear_y in (next_floor_y + 1)..=(next_floor_y + 3) {
+                set_uv(blocks, grid, lu, clear_y, lv, PlannedBlock::simple("minecraft:air"));
+                set_uv(blocks, grid, exu, clear_y, exv, PlannedBlock::simple("minecraft:air"));
             }
         }
     }
@@ -450,9 +701,12 @@ pub(crate) fn build_fireplace_and_chimney(
     let idx0 = rng.range_i32(0, 3) as usize;
     let (cu, cv, idu, idv) = (0..4)
         .map(|k| candidates[(idx0 + k) % 4])
-        .find(|&(cu, cv, _, _)| {
+        .find(|&(cu, cv, idu, idv)| {
             is_fp(grid, fp, cu, cv)
-                && !stairwell_uv.contains(&(cu, cv))
+                && !stairwell_uv.iter().any(|&(su, sv)| {
+                    (su - cu).abs() + (sv - cv).abs() <= 1
+                        || (su == cu + idu && sv == cv + idv)
+                })
                 && best_door.is_none_or(|(du, dv)| (cu - du).abs() + (cv - dv).abs() > 2)
         })?;
 
@@ -555,6 +809,7 @@ pub(crate) fn build_interior_zoning(
     bounds: [i32; 4],
     best_door: Option<(i32, i32)>,
     stairwell_uv: &[(i32, i32)],
+    upper_doors_uv: &[(i32, i32)],
     chimney_uv: Option<(i32, i32)>,
     spec: &BlueprintSpec,
     pal: &MaterialPalette,
@@ -635,10 +890,14 @@ pub(crate) fn build_interior_zoning(
         let ceil_y = floor_y + i32::from(spec.floor_height) - 1;
         let cu = (b_u0 + b_u1) / 2;
         let cv = (b_v0 + b_v1) / 2;
-        if floor_cells.contains(&(cu, cv)) && ceil_y > floor_y + 2 {
+        if floor_cells.contains(&(cu, cv))
+            && ceil_y > floor_y + 2
+            && !stairwell_uv.contains(&(cu, cv))
+            && !is_solid_or_occupied(blocks, grid, cu, ceil_y, cv)
+        {
             let light_id = pal.pick(MaterialPalette::SLOT_LIGHT, seed, cu, ceil_y, cv);
             let wide_hall = (b_u1 - b_u0) >= 9 && (b_v1 - b_v0) >= 9 && ceil_y >= floor_y + 5;
-            if wide_hall && is_lantern(&light_id) && !stairwell_uv.contains(&(cu, cv)) {
+            if wide_hall && is_lantern(&light_id) {
                 set_uv(
                     blocks,
                     grid,
@@ -647,14 +906,16 @@ pub(crate) fn build_interior_zoning(
                     cv,
                     PlannedBlock::with_props("minecraft:iron_chain", vec![("axis", "y")]),
                 );
-                set_uv(
-                    blocks,
-                    grid,
-                    cu,
-                    ceil_y - 1,
-                    cv,
-                    PlannedBlock::simple(pal.fence.clone()),
-                );
+                if !is_solid_or_occupied(blocks, grid, cu, ceil_y - 1, cv) {
+                    set_uv(
+                        blocks,
+                        grid,
+                        cu,
+                        ceil_y - 1,
+                        cv,
+                        PlannedBlock::simple(pal.fence.clone()),
+                    );
+                }
                 for &(du, dv) in &[(-1, 0), (1, 0), (0, -1), (0, 1)] {
                     let au = cu + du;
                     let av = cv + dv;
@@ -672,7 +933,10 @@ pub(crate) fn build_interior_zoning(
                         );
                     }
                 }
-            } else if spec.floor_height >= 5 && is_lantern(&light_id) {
+            } else if spec.floor_height >= 5
+                && is_lantern(&light_id)
+                && !is_solid_or_occupied(blocks, grid, cu, ceil_y - 1, cv)
+            {
                 set_uv(
                     blocks,
                     grid,
@@ -724,7 +988,14 @@ pub(crate) fn build_interior_zoning(
         if sconce_y > floor_y + 1 {
             let mut placed_sconces = 0;
             for &(u, v) in floor_cells {
-                if placed_sconces >= 4 || (u + v) % 4 != 0 || stairwell_uv.contains(&(u, v)) {
+                if placed_sconces >= 4
+                    || (u + v) % 4 != 0
+                    || stairwell_uv.contains(&(u, v))
+                    || upper_doors_uv
+                        .iter()
+                        .any(|&(du, dv)| (du - u).abs() + (dv - v).abs() <= 1)
+                    || best_door.is_some_and(|(du, dv)| (du - u).abs() + (dv - v).abs() <= 1)
+                {
                     continue;
                 }
                 if !is_solid_or_occupied(blocks, grid, u, floor_y, v)
@@ -1546,6 +1817,13 @@ pub(crate) fn build_interior_zoning(
     // Optional 2nd-floor partition dividing Master Bedroom from Study/Guest suite on spacious houses/towers.
     let mut upper_split_u_opt: Option<i32> = None;
     let mut upper_door_clearance: Vec<(i32, i32)> = Vec::new();
+    for &(udu, udv) in upper_doors_uv {
+        for dv_cl in -1..=1 {
+            for du_cl in -1..=1 {
+                upper_door_clearance.push((udu + du_cl, udv + dv_cl));
+            }
+        }
+    }
     if spec.floors >= 2
         && spec.room_partitions
         && !matches!(spec.category, BuildCategory::Castle | BuildCategory::Temple)
@@ -1560,6 +1838,7 @@ pub(crate) fn build_interior_zoning(
                 u >= b_u0 + 3
                     && u <= b_u1 - 3
                     && !stairwell_uv.iter().any(|&(su, _)| (su - u).abs() <= 1)
+                    && !upper_doors_uv.iter().any(|&(udu, _)| (udu - u).abs() <= 1)
                     && chimney_uv.is_none_or(|(chu, _)| (chu - u).abs() > 1)
             })
             .find_map(|u| {
