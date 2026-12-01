@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, VecDeque};
 
+#[cfg(test)]
 use mod_api::{BlockMetadata, HostBlockStates};
 
 use crate::model::{BuildStyle, CardinalFacing, MaterialPalette};
@@ -312,6 +313,7 @@ pub fn host_item_id(host: &dyn mod_api::Host, key: mod_api::ItemKey) -> Option<S
 }
 
 /// Resolves an engine `BlockKey` to its canonical block ID string using the host block metadata.
+#[cfg(test)]
 pub fn host_block_id(host: &dyn mod_api::Host, key: mod_api::BlockKey) -> Option<String> {
     host.block_states()
         .name(key)

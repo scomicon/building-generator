@@ -1,12 +1,12 @@
 id = "building_generator"
 name = "Building Generator"
-version = "0.7.5"
-description = "Bilingual (EN/RU) procedural architecture mod: Survival Fair-Play (1:1 inventory + Ender Chest, server limits & anti-dupe BGH2 Undo/Redo) & Creative builder, 4-tab F8 UI with 1s tooltips, live 3D hologram, Living Interiors 2.0, smooth radial blend, style-tied 2-point Road/Bridge connector, walkable multi-floor stairs, 73 themes, 88 presets, 14 categories."
+version = "0.8.0"
+description = "Client-only stealth procedural architecture previewer (EN/RU): invisible to servers (side = client, zero network channels), 4-tab F8 UI with 1s tooltips, live 3D hologram + Y-layer slicing, local Pin/Undo/Redo (5), collision highlights, style-tied 2-point roads, client biome auto-style, 73 themes, 88 presets, and Survival BOM inventory readiness."
 authors = ["Building Generator Contributors"]
 license = "MIT"
 # A native mod: Rust in src/, compiled by the launcher against the game build [native] pins, beside data/ and assets/.
 api = "0.2"
-side = "both"
+side = "client"
 # registries: "May add blocks, items, mob effects and entity types to your worlds".
 capabilities = ["registries"]
 

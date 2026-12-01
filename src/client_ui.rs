@@ -3,25 +3,32 @@ use std::sync::Mutex;
 
 use mod_api::client::widgets::{Button, Outcome, TextField, WidgetId, Widgets};
 use mod_api::{
-    ClientHost, ClientTickPreEvent, CrosshairTarget, Flow, Heightmap, Identifier, InputKeyEvent,
-    KeyAction, MouseButtonPreEvent, RenderGuiPostEvent, ScreenCharTypedPreEvent,
-    ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
-    ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent,
-    ScreenRenderPostEvent, SubmitCustomGeometryEvent, Text, WorldDepth, WorldLine, WorldQuad,
+    ClientHost, ClientTickPreEvent, Command, CommandEvent, CrosshairTarget, Flow, Heightmap,
+    Identifier, InputKeyEvent, KeyAction, MouseButtonPreEvent, RegisterClientCommandsEvent,
+    RenderGuiPostEvent, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent,
+    ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
+    ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent,
+    SubmitCustomGeometryEvent, Text, WorldDepth, WorldLine, WorldQuad,
 };
 
+#[cfg(test)]
+use crate::model::BuildResponse;
 use crate::model::{
-    BuildCategory, BuildRequest, BuildResponse, BuildStyle, CardinalFacing, MaterialPalette,
-    NoiseLevel, RedoRequest, RerollRequest, RoadConnectRequest, SetLangRequest, UiLang,
-    UndoRequest,
+    BuildCategory, BuildRequest, BuildStyle, CardinalFacing, MaterialPalette, NoiseLevel,
+    RoadConnectRequest, UiLang,
 };
-use crate::network::channels;
 use crate::persist::{
     MatFilter, MAX_SAVED_FAVORITES, SavedPreset, apply_block_to_slot, decode_share_code_lang,
     encode_share_code, filtered_picker_choices, parse_favorites, remove_block_from_slot_at,
     replace_block_in_slot_at, serialize_favorites, toggle_block_in_slot,
 };
+use crate::presets::{CLI_PRESETS, CLI_PRESET_DESCS_EN, cli_preset_desc, find_cli_preset};
 use mod_api::ConfigPath;
+
+#[inline]
+fn use_server_transport() -> bool {
+    false
+}
 
 pub const SCREEN_ID: &str = "building_generator";
 
@@ -132,6 +139,7 @@ fn apply_saved_preset(st: &mut ClientUiState, preset: SavedPreset) {
     st.bom_scroll = 0;
     st.bp_cache_key = None;
     st.preview_key = None;
+    st.pinned_road_bp = None;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -234,8 +242,41 @@ enum WorldSelectMode {
     PickingRoadEnd { start: [i32; 3] },
 }
 
+const MAX_CLIENT_HISTORY: usize = 5;
+
+#[derive(Clone)]
+struct ClientPreviewSnapshot {
+    was_pinned: bool,
+    origin: Option<[i32; 3]>,
+    dimension: String,
+    width: u16,
+    depth: u16,
+    height: u16,
+    category: BuildCategory,
+    style: BuildStyle,
+    facing: CardinalFacing,
+    roof_choice: RoofChoice,
+    toggles: [TriToggle; 5],
+    noise_level: NoiseLevel,
+    seed: u64,
+    description: String,
+    adapt_terrain: bool,
+    air_only: bool,
+    wear_pct: u8,
+    overgrowth_pct: u8,
+    living_decor: bool,
+    blend_radius: u8,
+    detected_biome: String,
+    palette_manual: bool,
+    palette: MaterialPalette,
+    road_req: Option<RoadConnectRequest>,
+    show_preview_box: bool,
+    show_frame_box: bool,
+}
+
 #[derive(Clone)]
 enum PendingAction {
+    #[allow(dead_code)]
     OpenMenu,
     CloseMenu,
     StartWorldSelect,
@@ -245,11 +286,11 @@ enum PendingAction {
     CopyShareCode(SavedPreset),
     PasteShareCode,
     CopyBomText(String),
-    SendBuild(BuildRequest),
-    SendRoad(RoadConnectRequest),
-    SendReroll(String),
-    SendUndo(String),
-    SendRedo(String),
+    ApplyBuild(BuildRequest, Option<ClientPreviewSnapshot>),
+    ApplyRoad(RoadConnectRequest),
+    Reroll,
+    Undo,
+    Redo,
 }
 
 #[derive(Clone, Copy)]
@@ -512,9 +553,13 @@ struct ClientUiState {
     bom_scroll: usize,
     bom_missing_only: bool,
     player_is_survival: bool,
+    server_cfg_synced: bool,
     server_allow_survival: bool,
+    #[allow(dead_code)]
     server_allow_undo: bool,
+    #[allow(dead_code)]
     server_allow_roads: bool,
+    #[allow(dead_code)]
     server_allow_ender_chest: bool,
     server_surv_max: [u16; 3],
     server_surv_max_blocks: usize,
@@ -522,6 +567,10 @@ struct ClientUiState {
     survival_bom: Vec<(String, u32)>,
     survival_needs_water_bucket: bool,
     survival_cost_bp_fp: u64,
+    pinned_road_bp: Option<(RoadConnectRequest, crate::generator::GeneratedBlueprint)>,
+    client_undo_stack: Vec<ClientPreviewSnapshot>,
+    client_redo_stack: Vec<ClientPreviewSnapshot>,
+    last_pinned_origin: Option<[i32; 3]>,
     world_blocks: Vec<String>,
     mat_filter: MatFilter,
     mat_search: String,
@@ -625,6 +674,7 @@ impl Default for ClientUiState {
             bom_scroll: 0,
             bom_missing_only: false,
             player_is_survival: false,
+            server_cfg_synced: false,
             server_allow_survival: true,
             server_allow_undo: true,
             server_allow_roads: true,
@@ -635,6 +685,10 @@ impl Default for ClientUiState {
             survival_bom: Vec::new(),
             survival_needs_water_bucket: false,
             survival_cost_bp_fp: 0,
+            pinned_road_bp: None,
+            client_undo_stack: Vec::new(),
+            client_redo_stack: Vec::new(),
+            last_pinned_origin: None,
             world_blocks: Vec::new(),
             mat_filter: MatFilter::All,
             mat_search: String::new(),
@@ -775,6 +829,7 @@ fn push_seed_history(st: &mut ClientUiState, old_seed: u64) {
     }
 }
 
+#[cfg(test)]
 fn parse_counter_marker(msg: &str, keys: &[&str]) -> Option<usize> {
     for &key in keys {
         if let Some(pos) = msg.find(key) {
@@ -840,6 +895,7 @@ fn survival_readiness(st: &ClientUiState) -> (u32, u32, u32, usize) {
     (ready, total, missing_items, missing_types)
 }
 
+#[cfg(test)]
 pub fn on_server_response(resp: BuildResponse) {
     with_state(|st| {
         if resp.message == "__OPEN_GUI__" {
@@ -851,6 +907,7 @@ pub fn on_server_response(resp: BuildResponse) {
         } else if let Some(rest) = resp.message.strip_prefix("__SURVIVAL_CFG__:") {
             let parts: Vec<&str> = rest.split(':').collect();
             if parts.len() >= 8 {
+                st.server_cfg_synced = true;
                 st.server_allow_survival = parts[0] != "0";
                 st.server_allow_undo = parts[1] != "0";
                 st.server_allow_roads = parts[2] != "0";
@@ -915,6 +972,7 @@ pub fn on_server_response(resp: BuildResponse) {
     });
 }
 
+#[cfg(test)]
 pub fn on_biome_response(resp: crate::model::BiomeQueryResponse) {
     with_state(|st| {
         let next = resp.biome.trim().to_owned();
@@ -1400,8 +1458,6 @@ fn append_tag_to_description(st: &mut ClientUiState, phrase: &str) {
     }
 }
 
-use crate::server_builder::{CLI_PRESETS, CLI_PRESET_DESCS_EN, cli_preset_desc};
-
 fn sync_palette_from_ui(st: &mut ClientUiState) {
     if !st.palette_manual {
         let biome = if st.use_biome_auto {
@@ -1495,6 +1551,7 @@ fn apply_preset_by_idx(st: &mut ClientUiState, raw_idx: usize) {
     st.description = desc.to_owned();
     st.palette_manual = false;
     sync_palette_from_ui(st);
+    st.pinned_road_bp = None;
     st.preview_key = None;
     st.status = match st.lang {
         UiLang::En => format!("Structure {}/{}: {} ({}x{}x{})", idx + 1, len, cat.label(UiLang::En), w, d, h),
@@ -3037,7 +3094,24 @@ fn build_screen(st: &ClientUiState, size: [f32; 2]) -> BuiltScreen {
     let redo_w = (inner_w * 0.19).floor();
     let close_w = inner_w - gen_w - reroll_w - undo_w - redo_w - gap * 4.0;
 
-    let generate_lbl = if st.player_is_survival {
+    let client_only = !use_server_transport() && !st.server_cfg_synced;
+    let generate_lbl = if client_only {
+        if st.player_is_survival {
+            let (_, _, miss_items, _) = survival_readiness(st);
+            if miss_items == 0 && !st.survival_bom.is_empty() {
+                tr(lang, "PIN 3D ✓", "МАКЕТ 3D ✓").to_owned()
+            } else if miss_items > 0 {
+                match lang {
+                    UiLang::En => format!("PIN 3D (-{miss_items})"),
+                    UiLang::Ru => format!("МАКЕТ (-{miss_items})"),
+                }
+            } else {
+                tr(lang, "PIN 3D", "МАКЕТ 3D").to_owned()
+            }
+        } else {
+            tr(lang, "PIN 3D", "МАКЕТ 3D").to_owned()
+        }
+    } else if st.player_is_survival {
         let (_, _, miss_items, _) = survival_readiness(st);
         if miss_items == 0 && !st.survival_bom.is_empty() {
             tr(lang, "BUILD ✓", "ПОСТРОИТЬ ✓").to_owned()
@@ -3058,8 +3132,18 @@ fn build_screen(st: &ClientUiState, size: [f32; 2]) -> BuiltScreen {
         [px + pad, foot_y, gen_w, 20.0],
         generate_lbl,
         true,
-        tr(lang, "Generate Structure", "Построить здание"),
-        if st.player_is_survival {
+        if client_only {
+            tr(lang, "Pin 3D Hologram Locally", "Закрепить 3D-макет локально")
+        } else {
+            tr(lang, "Generate Structure", "Построить здание")
+        },
+        if client_only {
+            tr(
+                lang,
+                "Pin this 3D schematic hologram in the world & check BOM/collisions locally (invisible to servers, places no server blocks).",
+                "Закрепить 3D-голограмму в мире и проверить коллизии/смету локально (сервер не видит мод и не меняет блоки).",
+            )
+        } else if st.player_is_survival {
             tr(
                 lang,
                 "Build in Survival Fair-Play mode: consumes exact items 1:1 from Inventory & Ender Chest (no free loot/NPCs).",
@@ -3079,12 +3163,24 @@ fn build_screen(st: &ClientUiState, size: [f32; 2]) -> BuiltScreen {
         [px + pad + gen_w + gap, foot_y, reroll_w, 20.0],
         tr(lang, "Reroll", "Заново"),
         true,
-        tr(lang, "Reroll at Same Spot", "Перегенерировать здесь же"),
-        tr(
-            lang,
-            "Undo the last structure and rebuild it in the exact same spot with a new seed.",
-            "Откатить последнюю постройку и сразу возвести новую версию на том же месте.",
-        ),
+        if client_only {
+            tr(lang, "Reroll 3D Hologram", "Перегенерировать 3D-макет")
+        } else {
+            tr(lang, "Reroll at Same Spot", "Перегенерировать здесь же")
+        },
+        if client_only {
+            tr(
+                lang,
+                "Generate a fresh seed variation of the 3D hologram at the exact same spot (adds previous state to local Undo).",
+                "Создать новый вариант 3D-макета с новым сидом на том же месте (предыдущий шаг попадёт в отмену).",
+            )
+        } else {
+            tr(
+                lang,
+                "Undo the last structure and rebuild it in the exact same spot with a new seed.",
+                "Откатить последнюю постройку и сразу возвести новую версию на том же месте.",
+            )
+        },
     );
     let undo_label = if st.undo_count > 0 {
         match lang {
@@ -3100,12 +3196,24 @@ fn build_screen(st: &ClientUiState, size: [f32; 2]) -> BuiltScreen {
         [px + pad + gen_w + reroll_w + gap * 2.0, foot_y, undo_w, 20.0],
         undo_label,
         true,
-        tr(lang, "Undo Last Build", "Отменить постройку"),
-        tr(
-            lang,
-            "Restore previous terrain blocks and remove spawned NPCs/decor (persists across restarts, up to 5 steps).",
-            "Восстановить исходные блоки и убрать заспавненных NPC (история до 5 шагов сохраняется на диск).",
-        ),
+        if client_only {
+            tr(lang, "Undo 3D Variant", "Отменить 3D-вариант")
+        } else {
+            tr(lang, "Undo Last Build", "Отменить постройку")
+        },
+        if client_only {
+            tr(
+                lang,
+                "Revert to the previous pinned 3D hologram or position (up to 5 local steps).",
+                "Вернуть предыдущий 3D-макет или точку в локальной истории (до 5 шагов).",
+            )
+        } else {
+            tr(
+                lang,
+                "Restore previous terrain blocks and remove spawned NPCs/decor (persists across restarts, up to 5 steps).",
+                "Восстановить исходные блоки и убрать заспавненных NPC (история до 5 шагов сохраняется на диск).",
+            )
+        },
     );
     let redo_label = if st.redo_count > 0 {
         match lang {
@@ -3121,12 +3229,24 @@ fn build_screen(st: &ClientUiState, size: [f32; 2]) -> BuiltScreen {
         [px + pad + gen_w + reroll_w + undo_w + gap * 3.0, foot_y, redo_w, 20.0],
         redo_label,
         true,
-        tr(lang, "Redo Undone Build", "Вернуть постройку"),
-        tr(
-            lang,
-            "Re-apply the last undone structure or road build from history.",
-            "Повторно применить отменённую постройку или дорогу из истории.",
-        ),
+        if client_only {
+            tr(lang, "Redo 3D Variant", "Вернуть 3D-вариант")
+        } else {
+            tr(lang, "Redo Undone Build", "Вернуть постройку")
+        },
+        if client_only {
+            tr(
+                lang,
+                "Re-apply the last undone 3D hologram variant or road preview from local history.",
+                "Повторно применить отменённый 3D-макет или дорогу из локальной истории.",
+            )
+        } else {
+            tr(
+                lang,
+                "Re-apply the last undone structure or road build from history.",
+                "Повторно применить отменённую постройку или дорогу из истории.",
+            )
+        },
     );
     let close_btn = add_tip_btn(
         &mut w,
@@ -3685,44 +3805,57 @@ fn handle_widget_input(host: &dyn ClientHost, input: impl FnOnce(&mut Widgets) -
                 } else if Some(id) == h.road_connect_btn {
                     st.pending = Some(PendingAction::StartRoadSelect);
                 } else if Some(id) == h.w_dec {
+                    st.pinned_road_bp = None;
                     st.width = st.width.saturating_sub(2).max(7);
                     st.dirty = true;
                 } else if Some(id) == h.w_inc {
+                    st.pinned_road_bp = None;
                     let step = if st.width >= 48 { 4 } else { 2 };
                     st.width = (st.width + step).min(96);
                     st.dirty = true;
                 } else if Some(id) == h.d_dec {
+                    st.pinned_road_bp = None;
                     st.depth = st.depth.saturating_sub(2).max(7);
                     st.dirty = true;
                 } else if Some(id) == h.d_inc {
+                    st.pinned_road_bp = None;
                     let step = if st.depth >= 48 { 4 } else { 2 };
                     st.depth = (st.depth + step).min(96);
                     st.dirty = true;
                 } else if Some(id) == h.h_dec {
+                    st.pinned_road_bp = None;
                     st.height = st.height.saturating_sub(1).max(5);
                     st.dirty = true;
                 } else if Some(id) == h.h_inc {
+                    st.pinned_road_bp = None;
                     st.height = (st.height + 1).min(48);
                     st.dirty = true;
                 } else if Some(id) == h.preset_small {
+                    st.pinned_road_bp = None;
                     (st.width, st.depth, st.height) = (9, 9, 8);
                     st.dirty = true;
                 } else if Some(id) == h.preset_med {
+                    st.pinned_road_bp = None;
                     (st.width, st.depth, st.height) = (13, 11, 12);
                     st.dirty = true;
                 } else if Some(id) == h.preset_large {
+                    st.pinned_road_bp = None;
                     (st.width, st.depth, st.height) = (19, 15, 16);
                     st.dirty = true;
                 } else if Some(id) == h.preset_tower {
+                    st.pinned_road_bp = None;
                     (st.width, st.depth, st.height) = (9, 9, 22);
                     st.category = BuildCategory::Tower;
                     st.dirty = true;
                 } else if Some(id) == h.place_front {
+                    st.pinned_road_bp = None;
                     st.pending = Some(PendingAction::PlaceInFront);
                     st.dirty = true;
                 } else if Some(id) == h.pick_world {
+                    st.pinned_road_bp = None;
                     st.pending = Some(PendingAction::StartWorldSelect);
                 } else if Some(id) == h.rotate_btn {
+                    st.pinned_road_bp = None;
                     st.facing = st.facing.next();
                     st.dirty = true;
                 } else if Some(id) == h.y_dec_btn {
@@ -3854,6 +3987,7 @@ fn handle_widget_input(host: &dyn ClientHost, input: impl FnOnce(&mut Widgets) -
                 } else if Some(id) == h.share_paste_btn {
                     st.pending = Some(PendingAction::PasteShareCode);
                 } else if Some(id) == h.cat_btn {
+                    st.pinned_road_bp = None;
                     st.category = st.category.next();
                     if st.category == BuildCategory::Settlement && (st.width < 36 || st.depth < 36) {
                         st.width = st.width.max(41);
@@ -3868,6 +4002,7 @@ fn handle_widget_input(host: &dyn ClientHost, input: impl FnOnce(&mut Widgets) -
                     }
                     st.dirty = true;
                 } else if Some(id) == h.style_btn {
+                    st.pinned_road_bp = None;
                     st.style = st.style.next();
                     if st.style != BuildStyle::Auto {
                         st.palette_manual = false;
@@ -3875,6 +4010,7 @@ fn handle_widget_input(host: &dyn ClientHost, input: impl FnOnce(&mut Widgets) -
                     sync_palette_from_ui(st);
                     st.dirty = true;
                 } else if Some(id) == h.roof_btn {
+                    st.pinned_road_bp = None;
                     st.roof_choice = st.roof_choice.next();
                     st.dirty = true;
                 } else if Some(id) == h.noise_btn {
@@ -4232,13 +4368,13 @@ fn handle_widget_input(host: &dyn ClientHost, input: impl FnOnce(&mut Widgets) -
                     queue_build_from_state(host, st);
                 } else if id == h.reroll_btn {
                     st.status = tr(st.lang, "Rerolling with a new seed...", "Перегенерация с новым шумом...").into();
-                    st.pending = Some(PendingAction::SendReroll(st.dimension.clone()));
+                    st.pending = Some(PendingAction::Reroll);
                 } else if id == h.undo_btn {
-                    st.status = tr(st.lang, "Undoing last build...", "Отмена последней постройки...").into();
-                    st.pending = Some(PendingAction::SendUndo(st.dimension.clone()));
+                    st.status = tr(st.lang, "Undoing last action...", "Отмена последнего действия...").into();
+                    st.pending = Some(PendingAction::Undo);
                 } else if id == h.redo_btn {
-                    st.status = tr(st.lang, "Redoing undone build...", "Возврат отменённой постройки...").into();
-                    st.pending = Some(PendingAction::SendRedo(st.dimension.clone()));
+                    st.status = tr(st.lang, "Redoing undone action...", "Возврат действия...").into();
+                    st.pending = Some(PendingAction::Redo);
                 } else if id == h.close_btn {
                     st.pending = Some(PendingAction::CloseMenu);
                 }
@@ -4264,6 +4400,7 @@ fn facing_forward_xz(f: CardinalFacing) -> [i32; 2] {
 }
 
 fn queue_build_from_state(host: &dyn ClientHost, st: &mut ClientUiState) {
+    let prev_snap = snapshot_from_state(st, st.pinned_road_bp.as_ref().map(|(r, _)| r.clone()));
     st.build_seq = st.build_seq.wrapping_add(1);
     if st.auto_seed {
         push_seed_history(st, st.seed);
@@ -4308,11 +4445,12 @@ fn queue_build_from_state(host: &dyn ClientHost, st: &mut ClientUiState) {
         spawn_npcs: st.spawn_npcs,
         blend_radius: if st.adapt_terrain { st.blend_radius } else { 0 },
     };
+    st.pinned_road_bp = None;
     st.status = match st.lang {
-        UiLang::En => format!("Build (seed {}) sent...", st.seed),
-        UiLang::Ru => format!("Генерация (сид {}) отправлена...", st.seed),
+        UiLang::En => format!("Pinning 3D hologram (seed {})...", st.seed),
+        UiLang::Ru => format!("Закрепляю 3D-макет (сид {})...", st.seed),
     };
-    st.pending = Some(PendingAction::SendBuild(req));
+    st.pending = Some(PendingAction::ApplyBuild(req, Some(prev_snap)));
 }
 
 pub fn on_input_key(host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
@@ -4602,12 +4740,15 @@ pub fn on_mouse_button_pre(host: &mut dyn ClientHost, event: &mut MouseButtonPre
             WorldSelectMode::PickingCorner1 => {
                 if event.button == 1 {
                     // Right-click: quick anchor placement keeping W x D x H!
+                    st.pinned_road_bp = None;
                     st.origin = Some([
                         hit_pos[0] - i32::from(st.width / 2),
                         hit_pos[1],
                         hit_pos[2] - i32::from(st.depth / 2),
                     ]);
                     st.world_select = WorldSelectMode::Inactive;
+                    st.preview_key = None;
+                    st.world_mask_key = None;
                     st.status = match st.lang {
                         UiLang::En => format!("Area set: {:?}", st.origin.unwrap()),
                         UiLang::Ru => format!("Область выбрана: {:?}", st.origin.unwrap()),
@@ -4616,6 +4757,7 @@ pub fn on_mouse_button_pre(host: &mut dyn ClientHost, event: &mut MouseButtonPre
                     true
                 } else if event.button == 0 {
                     // Left-click: set Corner 1 for 2-point area stretch!
+                    st.pinned_road_bp = None;
                     st.world_select = WorldSelectMode::PickingCorner2 { c1: hit_pos };
                     false
                 } else {
@@ -4624,6 +4766,7 @@ pub fn on_mouse_button_pre(host: &mut dyn ClientHost, event: &mut MouseButtonPre
             }
             WorldSelectMode::PickingCorner2 { c1 } => {
                 if event.button == 0 || event.button == 1 {
+                    st.pinned_road_bp = None;
                     let min_x = c1[0].min(hit_pos[0]);
                     let min_z = c1[2].min(hit_pos[2]);
                     let max_x = c1[0].max(hit_pos[0]);
@@ -4633,6 +4776,8 @@ pub fn on_mouse_button_pre(host: &mut dyn ClientHost, event: &mut MouseButtonPre
                     st.depth = ((max_z - min_z + 1) as u16).clamp(7, 96);
                     st.origin = Some([min_x, min_y, min_z]);
                     st.world_select = WorldSelectMode::Inactive;
+                    st.preview_key = None;
+                    st.world_mask_key = None;
                     st.status = match st.lang {
                         UiLang::En => format!("Area {}x{} @ ({}, {}, {})", st.width, st.depth, min_x, min_y, min_z),
                         UiLang::Ru => format!("Область {}x{} @ ({}, {}, {})", st.width, st.depth, min_x, min_y, min_z),
@@ -4645,6 +4790,7 @@ pub fn on_mouse_button_pre(host: &mut dyn ClientHost, event: &mut MouseButtonPre
             }
             WorldSelectMode::MovePreview => {
                 if event.button == 0 || event.button == 1 {
+                    st.pinned_road_bp = None;
                     st.origin = Some([
                         hit_pos[0] - i32::from(st.width / 2),
                         hit_pos[1],
@@ -4736,7 +4882,7 @@ pub fn on_mouse_button_pre(host: &mut dyn ClientHost, event: &mut MouseButtonPre
                     };
                     st.hud_toast = Some((msg.clone(), now + 2600));
                     st.status = msg;
-                    st.pending = Some(PendingAction::SendRoad(req));
+                    st.pending = Some(PendingAction::ApplyRoad(req));
                     st.dirty = true;
                     true
                 } else {
@@ -4786,11 +4932,16 @@ pub fn on_client_tick_pre(host: &mut dyn ClientHost, _: &mut ClientTickPreEvent)
                 st.was_playing = true;
                 st.undo_count = 0;
                 st.redo_count = 0;
+                st.server_cfg_synced = false;
                 st.player_is_survival = false;
                 st.inv_totals.clear();
                 st.survival_bom.clear();
                 st.survival_cost_bp_fp = 0;
-                if st.pending_send_lang.is_none() {
+                st.pinned_road_bp = None;
+                st.client_undo_stack.clear();
+                st.client_redo_stack.clear();
+                st.last_pinned_origin = None;
+                if use_server_transport() && st.pending_send_lang.is_none() {
                     st.pending_send_lang = Some(st.lang);
                 }
                 st.dirty = true;
@@ -4835,12 +4986,7 @@ pub fn on_client_tick_pre(host: &mut dyn ClientHost, _: &mut ClientTickPreEvent)
             let _ = host.data_files().write(&p, l.code().as_bytes());
         }
 
-        let send_lang = with_state(|st| st.pending_send_lang.take());
-        if let Some(l) = send_lang
-            && let Some(ch) = channels()
-        {
-            let _ = ch.to_server_lang.send(host, &SetLangRequest { lang: l });
-        }
+        let _ = with_state(|st| st.pending_send_lang.take());
 
         let need_load = with_state(|st| !st.favorites_loaded);
         if need_load {
@@ -4920,21 +5066,29 @@ pub fn on_client_tick_pre(host: &mut dyn ClientHost, _: &mut ClientTickPreEvent)
                     None
                 } else {
                     st.last_biome_query = Some(key);
-                    Some(crate::model::BiomeQueryRequest {
-                        dimension: dim,
-                        x: sx,
-                        y: sy,
-                        z: sz,
-                    })
+                    Some((dim, sx, sy, sz))
                 }
             })
         } else {
             None
         };
-        if let Some(bq) = biome_query
-            && let Some(ch) = channels()
+        if let Some((dim, sx, sy, sz)) = biome_query
+            && let Some(biome) = host
+                .level(&dim)
+                .or_else(|| host.local_player().and_then(|lp| lp.level(host)))
+                .and_then(|lvl| lvl.client_biome(host, [sx, sy, sz]))
         {
-            let _ = ch.to_server_biome.send(host, &bq);
+            with_state(|st| {
+                let next = biome.trim().to_owned();
+                if !next.is_empty() && st.detected_biome != next {
+                    st.detected_biome = next;
+                    if st.use_biome_auto && !st.palette_manual {
+                        sync_palette_from_ui(st);
+                    }
+                    st.preview_key = None;
+                    st.dirty = true;
+                }
+            });
         }
     } else {
         with_state(|st| {
@@ -4942,6 +5096,11 @@ pub fn on_client_tick_pre(host: &mut dyn ClientHost, _: &mut ClientTickPreEvent)
                 st.was_playing = false;
                 st.undo_count = 0;
                 st.redo_count = 0;
+                st.server_cfg_synced = false;
+                st.pinned_road_bp = None;
+                st.client_undo_stack.clear();
+                st.client_redo_stack.clear();
+                st.last_pinned_origin = None;
                 st.pending_send_lang = None;
                 st.terrain_cache_key = None;
                 st.cached_terrain_offsets = None;
@@ -4985,6 +5144,7 @@ pub fn on_client_tick_pre(host: &mut dyn ClientHost, _: &mut ClientTickPreEvent)
         PendingAction::StartWorldSelect => {
             host.mod_screen_close(SCREEN_ID);
             with_state(|st| {
+                st.pinned_road_bp = None;
                 st.world_select = WorldSelectMode::PickingCorner1;
                 st.aimed_block = current_aim_block(host);
             });
@@ -5013,6 +5173,7 @@ pub fn on_client_tick_pre(host: &mut dyn ClientHost, _: &mut ClientTickPreEvent)
         }
         PendingAction::PlaceInFront => {
             with_state(|st| {
+                st.pinned_road_bp = None;
                 compute_origin_in_front(host, st);
                 if let Some((rf, rp)) = st.saved_overlay_vis.take() {
                     st.show_frame_box = rf || !rp;
@@ -5079,65 +5240,23 @@ pub fn on_client_tick_pre(host: &mut dyn ClientHost, _: &mut ClientTickPreEvent)
                 };
             });
         }
-        PendingAction::SendBuild(req) => {
-            if let Some(ch) = channels() {
-                if let Err(e) = ch.to_server_build.send(host, &req) {
-                    with_state(|st| {
-                        st.status = match st.lang {
-                            UiLang::En => format!("Network error: {e:?}"),
-                            UiLang::Ru => format!("Ошибка сети: {e:?}"),
-                        };
-                    });
-                }
-            }
+        PendingAction::ApplyBuild(req, undo_snap) => {
+            apply_local_pin_build(host, req, undo_snap);
         }
-        PendingAction::SendReroll(dim) => {
-            if let Some(ch) = channels() {
-                if let Err(e) = ch.to_server_reroll.send(host, &RerollRequest { dimension: dim }) {
-                    with_state(|st| {
-                        st.status = match st.lang {
-                            UiLang::En => format!("Network error: {e:?}"),
-                            UiLang::Ru => format!("Ошибка сети: {e:?}"),
-                        };
-                    });
-                }
-            }
+        PendingAction::Reroll => {
+            apply_local_reroll(host);
         }
-        PendingAction::SendUndo(dim) => {
-            if let Some(ch) = channels() {
-                if let Err(e) = ch.to_server_undo.send(host, &UndoRequest { dimension: dim }) {
-                    with_state(|st| {
-                        st.status = match st.lang {
-                            UiLang::En => format!("Network error: {e:?}"),
-                            UiLang::Ru => format!("Ошибка сети: {e:?}"),
-                        };
-                    });
-                }
-            }
+        PendingAction::Undo => {
+            apply_local_undo(host);
         }
-        PendingAction::SendRedo(dim) => {
-            if let Some(ch) = channels() {
-                if let Err(e) = ch.to_server_redo.send(host, &RedoRequest { dimension: dim }) {
-                    with_state(|st| {
-                        st.status = match st.lang {
-                            UiLang::En => format!("Network error: {e:?}"),
-                            UiLang::Ru => format!("Ошибка сети: {e:?}"),
-                        };
-                    });
-                }
-            }
+        PendingAction::Redo => {
+            apply_local_redo(host);
         }
-        PendingAction::SendRoad(req) => {
-            if let Some(ch) = channels() {
-                if let Err(e) = ch.to_server_road.send(host, &req) {
-                    with_state(|st| {
-                        st.status = match st.lang {
-                            UiLang::En => format!("Network error: {e:?}"),
-                            UiLang::Ru => format!("Ошибка сети: {e:?}"),
-                        };
-                    });
-                }
-            }
+        PendingAction::ApplyRoad(req) => {
+            let prev = with_state(|st| {
+                snapshot_from_state(st, st.pinned_road_bp.as_ref().map(|(r, _)| r.clone()))
+            });
+            apply_local_pin_road(host, req, Some(prev));
         }
     }
 }
@@ -5221,10 +5340,27 @@ pub fn on_screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPost
     }
     let size = event.draw.size();
 
-    let active = with_state(|st| {
-        effective_preview_box(st.world_select, st.aimed_block, st.origin, st.width, st.depth, st.height)
+    let (active, has_pinned_road) = with_state(|st| {
+        let rbox = st
+            .pinned_road_bp
+            .as_ref()
+            .map(|(_, bp)| (bp.origin, bp.width, bp.depth, bp.height));
+        (
+            effective_preview_box(
+                st.world_select,
+                st.aimed_block,
+                st.origin,
+                st.width,
+                st.depth,
+                st.height,
+                rbox,
+            ),
+            st.pinned_road_bp.is_some(),
+        )
     });
-    if let Some((bmin, _bmax, eff_w, eff_d, _eff_h)) = active {
+    if !has_pinned_road
+        && let Some((bmin, _bmax, eff_w, eff_d, _eff_h)) = active
+    {
         sync_client_terrain_for_preview(host, bmin, eff_w, eff_d, true);
     }
 
@@ -5292,7 +5428,19 @@ pub fn on_screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPost
         };
         event.draw.text(&title, [px + pad, py + 6.0], 0xFFF8_FAFC, true);
         let title_w = event.draw.text_width(&title);
-        let (mode_lbl, mode_bg, mode_fg) = if st.player_is_survival {
+        let client_only = !use_server_transport() && !st.server_cfg_synced;
+        let (mode_lbl, mode_bg, mode_fg) = if client_only {
+            if st.player_is_survival {
+                let (_, _, miss_cnt, _) = surv_readiness;
+                if miss_cnt == 0 && surv_bom_non_empty {
+                    (tr(lang, "CLIENT • SURV ✓", "КЛИЕНТ • ВЫЖ. ✓"), 0xAA06_5F46, 0xFF6E_E7B7)
+                } else {
+                    (tr(lang, "CLIENT • SURV", "КЛИЕНТ • ВЫЖ."), 0xAA78_350F, 0xFFFDE68A)
+                }
+            } else {
+                (tr(lang, "CLIENT 3D", "КЛИЕНТ 3D"), 0xAA0C_4A6E, 0xFF7D_D3FC)
+            }
+        } else if st.player_is_survival {
             let (_, _, miss_cnt, _) = surv_readiness;
             if !st.server_allow_survival {
                 (tr(lang, "NO SURV", "ЗАПРЕТ"), 0xAA7F_1D1D, 0xFFFCA5A5)
@@ -5611,7 +5759,8 @@ pub fn on_screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPost
                 (0, m) => format!(" | {}:{m}%", tr(lang, "M", "З")),
                 (w, m) => format!(" | {}:{w}% {}:{m}%", tr(lang, "W", "И"), tr(lang, "M", "З")),
             };
-            let over_surv_cap = st.player_is_survival
+            let over_surv_cap = st.server_cfg_synced
+                && st.player_is_survival
                 && (st.width > st.server_surv_max[0]
                     || st.depth > st.server_surv_max[1]
                     || st.height > st.server_surv_max[2]
@@ -6095,6 +6244,7 @@ fn effective_preview_box(
     w: u16,
     d: u16,
     h: u16,
+    pinned_road_box: Option<([i32; 3], u16, u16, u16)>,
 ) -> Option<([i32; 3], [i32; 3], u16, u16, u16)> {
     match mode {
         WorldSelectMode::PickingCorner2 { c1 } => {
@@ -6117,9 +6267,21 @@ fn effective_preview_box(
             let max = [min[0] + i32::from(w), min[1] + i32::from(h), min[2] + i32::from(d)];
             (min, max, w, d, h)
         }),
-        WorldSelectMode::Inactive | WorldSelectMode::MovePreview => origin.map(|o| {
-            (o, [o[0] + i32::from(w), o[1] + i32::from(h), o[2] + i32::from(d)], w, d, h)
-        }),
+        WorldSelectMode::Inactive | WorldSelectMode::MovePreview => {
+            if let Some((ro, rw, rd, rh)) = pinned_road_box {
+                Some((
+                    ro,
+                    [ro[0] + i32::from(rw), ro[1] + i32::from(rh), ro[2] + i32::from(rd)],
+                    rw,
+                    rd,
+                    rh,
+                ))
+            } else {
+                origin.map(|o| {
+                    (o, [o[0] + i32::from(w), o[1] + i32::from(h), o[2] + i32::from(d)], w, d, h)
+                })
+            }
+        }
         WorldSelectMode::PickingRoadStart | WorldSelectMode::PickingRoadEnd { .. } => None,
     }
 }
@@ -6144,6 +6306,49 @@ fn terrain_fingerprint(offsets: Option<&[i32]>, waters: Option<&[i32]>) -> u64 {
         }
     }
     h
+}
+
+fn sample_terrain_grid_on_client(
+    host: &dyn ClientHost,
+    origin: [i32; 3],
+    w: u16,
+    d: u16,
+) -> (Option<Vec<i32>>, Option<Vec<i32>>) {
+    let iw = i32::from(w.clamp(7, 192));
+    let id = i32::from(d.clamp(7, 192));
+    let mut cols = Vec::with_capacity((iw * id) as usize);
+    for lz in 0..id {
+        for lx in 0..iw {
+            cols.push((origin[0] + lx, origin[2] + lz));
+        }
+    }
+
+    let surf = host
+        .client_surface_heights(&cols, Heightmap::MotionBlockingNoLeaves)
+        .ok();
+    let floor = surf
+        .as_ref()
+        .and_then(|_| host.client_surface_heights(&cols, Heightmap::OceanFloor).ok());
+
+    if let Some(surf_h) = surf {
+        let off: Vec<i32> = surf_h
+            .iter()
+            .map(|opt| opt.map_or(0, |sy| (sy - 1) - origin[1]))
+            .collect();
+        let wat = floor.map(|fl| {
+            surf_h
+                .iter()
+                .zip(fl.iter())
+                .map(|(s, f)| match (s, f) {
+                    (Some(sy), Some(fy)) if sy > fy => (sy - fy).clamp(0, 16),
+                    _ => 0,
+                })
+                .collect::<Vec<i32>>()
+        });
+        (Some(off), wat)
+    } else {
+        (None, None)
+    }
 }
 
 fn sync_client_terrain_for_preview(
@@ -6176,39 +6381,8 @@ fn sync_client_terrain_for_preview(
         return;
     };
 
-    let iw = i32::from(w.clamp(7, 96));
-    let id = i32::from(d.clamp(7, 96));
-    let mut cols = Vec::with_capacity((iw * id) as usize);
-    for lz in 0..id {
-        for lx in 0..iw {
-            cols.push((origin[0] + lx, origin[2] + lz));
-        }
-    }
-
-    let surf = host.client_surface_heights(&cols, Heightmap::MotionBlockingNoLeaves).ok();
-    let floor = surf
-        .as_ref()
-        .and_then(|_| host.client_surface_heights(&cols, Heightmap::OceanFloor).ok());
-
-    let (offsets, waters) = if let Some(surf_h) = surf {
-        let off: Vec<i32> = surf_h
-            .iter()
-            .map(|opt| opt.map_or(0, |sy| (sy - 1) - origin[1]))
-            .collect();
-        let wat = floor.map(|fl| {
-            surf_h
-                .iter()
-                .zip(fl.iter())
-                .map(|(s, f)| match (s, f) {
-                    (Some(sy), Some(fy)) if sy > fy => (sy - fy).clamp(0, 16),
-                    _ => 0,
-                })
-                .collect::<Vec<i32>>()
-        });
-        (Some(off), wat)
-    } else {
-        (None, None)
-    };
+    let (offsets, waters) =
+        sample_terrain_grid_on_client(host, origin, w.clamp(7, 96), d.clamp(7, 96));
 
     let fp = terrain_fingerprint(offsets.as_deref(), waters.as_deref());
     with_state(|st| {
@@ -6444,7 +6618,23 @@ fn ensure_preview_cached_with_host(
         living_decor: st.living_decor,
         biome_hint: biome_key.clone(),
     };
-    if st.bp_cache_key.as_ref() != Some(&bp_key) || st.cached_bp.is_none() {
+    if let Some((_, road_bp)) = st.pinned_road_bp.as_ref() {
+        let road_fp = blueprint_block_hash(road_bp);
+        if st.cached_bp_fp != road_fp || st.cached_bp.is_none() || st.bp_cache_key.is_some() {
+            let (bom_total, bom_list) = road_bp.material_breakdown();
+            if st.preview_total_blocks != bom_total || st.preview_bom != bom_list {
+                st.preview_total_blocks = bom_total;
+                st.preview_bom = bom_list;
+                st.dirty = true;
+            }
+            st.cached_bp_fp = road_fp;
+            st.cached_bp = Some(road_bp.clone());
+            st.bp_cache_key = None;
+            st.world_mask_key = None;
+            st.preview_key = None;
+            st.survival_cost_bp_fp = 0;
+        }
+    } else if st.bp_cache_key.as_ref() != Some(&bp_key) || st.cached_bp.is_none() {
         let req = BuildRequest {
             dimension: st.dimension.clone(),
             origin_x: 0,
@@ -6576,6 +6766,10 @@ pub fn on_submit_custom_geometry(
         } else {
             ""
         };
+        let pinned_road_box = st
+            .pinned_road_bp
+            .as_ref()
+            .map(|(_, bp)| (bp.origin, bp.width, bp.depth, bp.height));
         (
             st.world_select,
             st.aimed_block,
@@ -6590,6 +6784,7 @@ pub fn on_submit_custom_geometry(
             st.road_auto_bridge,
             st.show_preview_box,
             st.show_frame_box,
+            pinned_road_box,
         )
     });
 
@@ -6607,6 +6802,7 @@ pub fn on_submit_custom_geometry(
         road_auto_bridge,
         show_preview,
         show_frame,
+        pinned_road_box,
     ) = snapshot;
 
     if matches!(
@@ -6715,17 +6911,21 @@ pub fn on_submit_custom_geometry(
         return;
     }
 
-    if mode == WorldSelectMode::Inactive && ((!show_preview && !show_frame) || origin.is_none()) {
+    if mode == WorldSelectMode::Inactive
+        && ((!show_preview && !show_frame) || (origin.is_none() && pinned_road_box.is_none()))
+    {
         return;
     }
 
-    let active_box = effective_preview_box(mode, aimed, origin, w, d, h);
+    let active_box = effective_preview_box(mode, aimed, origin, w, d, h, pinned_road_box);
     let Some((bmin, bmax, eff_w, eff_d, eff_h)) = active_box else {
         return;
     };
 
     // Refresh real client surface terrain heights on hover/relocation when Terrain adaptation is ON.
-    sync_client_terrain_for_preview(host, bmin, eff_w, eff_d, false);
+    if pinned_road_box.is_none() {
+        sync_client_terrain_for_preview(host, bmin, eff_w, eff_d, false);
+    }
 
     let usage = event.draw.usage();
     let avail_quads = (usage.quad_capacity.saturating_sub(usage.quads) as usize).saturating_sub(8);
@@ -6802,7 +7002,7 @@ pub fn on_submit_custom_geometry(
         }
     }
 
-    if draw_frame {
+    if draw_frame && pinned_road_box.is_none() {
         // Golden directional arrow on front entrance side!
         let cx = (fmin[0] + fmax[0]) * 0.5;
         let cz = (fmin[2] + fmax[2]) * 0.5;
@@ -6849,6 +7049,795 @@ pub fn on_submit_custom_geometry(
     if !quads.is_empty() {
         let _ = event.draw.quads(&quads);
     }
+}
+
+fn snapshot_from_state(
+    st: &ClientUiState,
+    road_req: Option<RoadConnectRequest>,
+) -> ClientPreviewSnapshot {
+    ClientPreviewSnapshot {
+        was_pinned: st.last_pinned_origin.is_some() || st.pinned_road_bp.is_some(),
+        origin: st.last_pinned_origin.or(st.origin),
+        dimension: st.dimension.clone(),
+        width: st.width,
+        depth: st.depth,
+        height: st.height,
+        category: st.category,
+        style: st.style,
+        facing: st.facing,
+        roof_choice: st.roof_choice,
+        toggles: st.toggles,
+        noise_level: st.noise_level,
+        seed: st.seed,
+        description: st.description.clone(),
+        adapt_terrain: st.adapt_terrain,
+        air_only: st.air_only,
+        wear_pct: st.wear_pct,
+        overgrowth_pct: st.overgrowth_pct,
+        living_decor: st.living_decor,
+        blend_radius: st.blend_radius,
+        detected_biome: st.detected_biome.clone(),
+        palette_manual: st.palette_manual,
+        palette: st.palette.clone(),
+        road_req,
+        show_preview_box: st.show_preview_box,
+        show_frame_box: st.show_frame_box,
+    }
+}
+
+fn push_client_undo(st: &mut ClientUiState, snap: ClientPreviewSnapshot) {
+    if st.client_undo_stack.len() >= MAX_CLIENT_HISTORY {
+        st.client_undo_stack.remove(0);
+    }
+    st.client_undo_stack.push(snap);
+    st.client_redo_stack.clear();
+    st.undo_count = st.client_undo_stack.len();
+    st.redo_count = 0;
+}
+
+fn restore_snapshot_to_state(st: &mut ClientUiState, snap: &ClientPreviewSnapshot) {
+    st.dimension = snap.dimension.clone();
+    st.width = snap.width;
+    st.depth = snap.depth;
+    st.height = snap.height;
+    st.category = snap.category;
+    st.style = snap.style;
+    st.facing = snap.facing;
+    st.roof_choice = snap.roof_choice;
+    st.toggles = snap.toggles;
+    st.noise_level = snap.noise_level;
+    st.seed = snap.seed;
+    st.seed_text = snap.seed.to_string();
+    st.description = snap.description.clone();
+    st.adapt_terrain = snap.adapt_terrain;
+    st.air_only = snap.air_only;
+    st.wear_pct = snap.wear_pct;
+    st.overgrowth_pct = snap.overgrowth_pct;
+    st.living_decor = snap.living_decor;
+    st.blend_radius = snap.blend_radius;
+    st.detected_biome = snap.detected_biome.clone();
+    st.palette_manual = snap.palette_manual;
+    st.palette = snap.palette.clone();
+    st.show_preview_box = snap.show_preview_box;
+    st.show_frame_box = snap.show_frame_box;
+    st.origin = snap.origin;
+    st.last_pinned_origin = if snap.was_pinned { snap.origin } else { None };
+    st.pinned_road_bp = None;
+    st.bp_cache_key = None;
+    st.preview_key = None;
+    st.world_mask_key = None;
+    st.terrain_cache_key = None;
+    st.dirty = true;
+}
+
+fn build_request_from_snapshot(snap: &ClientPreviewSnapshot, spawn_npcs: bool) -> BuildRequest {
+    let origin = snap.origin.unwrap_or([0, 64, 0]);
+    let mut parts: Vec<String> = Vec::new();
+    let trimmed = snap.description.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_owned());
+    }
+    let rtag = snap.roof_choice.tag(UiLang::En);
+    if !rtag.is_empty() {
+        parts.push(rtag.to_owned());
+    }
+    for (idx, (_, on_kw, off_kw)) in TOGGLE_META_EN.iter().enumerate() {
+        match snap.toggles[idx] {
+            TriToggle::On => parts.push((*on_kw).to_owned()),
+            TriToggle::Off => parts.push((*off_kw).to_owned()),
+            TriToggle::Auto => {}
+        }
+    }
+    BuildRequest {
+        dimension: snap.dimension.clone(),
+        origin_x: origin[0],
+        origin_y: origin[1],
+        origin_z: origin[2],
+        width: snap.width,
+        depth: snap.depth,
+        height: snap.height,
+        category: snap.category,
+        style: snap.style,
+        facing: snap.facing,
+        noise_level: snap.noise_level,
+        seed: snap.seed as i64,
+        description: parts.join(", "),
+        adapt_terrain: snap.adapt_terrain,
+        air_only: snap.air_only,
+        wear_pct: snap.wear_pct,
+        overgrowth_pct: snap.overgrowth_pct,
+        biome_hint: snap.detected_biome.clone(),
+        palette: snap.palette.clone(),
+        living_decor: snap.living_decor,
+        spawn_npcs,
+        blend_radius: if snap.adapt_terrain { snap.blend_radius } else { 0 },
+    }
+}
+
+fn format_local_survival_suffix(
+    st: &ClientUiState,
+    lang: UiLang,
+) -> String {
+    if !st.player_is_survival {
+        return String::new();
+    }
+    let (_, _, missing_types, missing_items) = survival_readiness(st);
+    if missing_types == 0 {
+        match lang {
+            UiLang::En => " | Inv: ready ✓".to_owned(),
+            UiLang::Ru => " | Инвент.: всё есть ✓".to_owned(),
+        }
+    } else {
+        match lang {
+            UiLang::En => format!(" | Inv missing: {missing_items}"),
+            UiLang::Ru => format!(" | Не хватает: {missing_items} шт."),
+        }
+    }
+}
+
+fn apply_local_pin_build(
+    host: &dyn ClientHost,
+    req: BuildRequest,
+    undo_snap: Option<ClientPreviewSnapshot>,
+) {
+    let origin = [req.origin_x, req.origin_y, req.origin_z];
+    let (terrain_off, water_dep) = if req.adapt_terrain {
+        sample_terrain_grid_on_client(host, origin, req.width, req.depth)
+    } else {
+        (None, None)
+    };
+    let terrain_fp = terrain_fingerprint(terrain_off.as_deref(), water_dep.as_deref());
+    let bp = crate::generator::generate_blueprint_with_water(
+        &req,
+        terrain_off.as_deref(),
+        water_dep.as_deref(),
+    );
+    let (bom_total, bom_list) = bp.material_breakdown();
+    let surv_cost = crate::gen_common::compute_blueprint_survival_cost(host, &bp);
+    let fp = blueprint_block_hash(&bp);
+
+    with_state(|st| {
+        if let Some(prev) = undo_snap {
+            push_client_undo(st, prev);
+        }
+        st.dimension = req.dimension.clone();
+        st.origin = Some(origin);
+        st.last_pinned_origin = Some(origin);
+        st.pinned_road_bp = None;
+        st.width = req.width;
+        st.depth = req.depth;
+        st.height = req.height;
+        st.category = req.category;
+        st.style = req.style;
+        st.facing = req.facing;
+        st.seed = req.seed as u64;
+        st.seed_text = st.seed.to_string();
+        st.show_preview_box = true;
+
+        if req.adapt_terrain {
+            st.terrain_cache_key = Some((true, origin[0], origin[1], origin[2], req.width, req.depth));
+            st.cached_terrain_offsets = terrain_off;
+            st.cached_water_depths = water_dep;
+            st.cached_terrain_fp = terrain_fp;
+        }
+
+        let eff_desc = effective_description(st);
+        let biome_key = if st.use_biome_auto {
+            st.detected_biome.clone()
+        } else {
+            String::new()
+        };
+        st.bp_cache_key = Some(BpCacheKey {
+            width: req.width,
+            depth: req.depth,
+            height: req.height,
+            category: st.category,
+            style: st.style,
+            facing: st.facing,
+            noise_level: st.noise_level,
+            eff_desc,
+            seed: st.seed,
+            roof_raw: st.roof_choice as u8,
+            toggles_raw: st.toggles.map(|t| t as u8),
+            adapt_terrain: st.adapt_terrain,
+            terrain_fp: if st.adapt_terrain { st.cached_terrain_fp } else { 0 },
+            palette_fp: palette_fingerprint(&st.palette),
+            wear_pct: st.wear_pct,
+            overgrowth_pct: st.overgrowth_pct,
+            living_decor: st.living_decor,
+            biome_hint: biome_key,
+        });
+        st.cached_bp = Some(bp);
+        st.cached_bp_fp = fp;
+        st.preview_total_blocks = bom_total;
+        st.preview_bom = bom_list;
+        st.survival_bom = surv_cost.items;
+        st.survival_needs_water_bucket = surv_cost.needs_water_bucket;
+        st.survival_cost_bp_fp = fp;
+        st.world_mask_key = None;
+        st.preview_key = None;
+        st.undo_count = st.client_undo_stack.len();
+        st.redo_count = st.client_redo_stack.len();
+
+        let surv_sfx = format_local_survival_suffix(st, st.lang);
+        let (u, r) = (st.undo_count, st.redo_count);
+        st.status = match st.lang {
+            UiLang::En => format!(
+                "Pinned 3D ({bom_total} bl, seed {}){surv_sfx} [undo {u}/{MAX_CLIENT_HISTORY} | redo {r}/{MAX_CLIENT_HISTORY}]",
+                st.seed
+            ),
+            UiLang::Ru => format!(
+                "3D-макет ({bom_total} бл., сид {}){surv_sfx} [отмен {u}/{MAX_CLIENT_HISTORY} | возвр. {r}/{MAX_CLIENT_HISTORY}]",
+                st.seed
+            ),
+        };
+        st.dirty = true;
+    });
+}
+
+fn apply_local_pin_road(
+    host: &dyn ClientHost,
+    req: RoadConnectRequest,
+    undo_snap: Option<ClientPreviewSnapshot>,
+) {
+    let margin = i32::from(req.road_width) / 2 + i32::from(req.blend_radius) + 3;
+    let min_x = req.start_x.min(req.end_x) - margin;
+    let max_x = req.start_x.max(req.end_x) + margin;
+    let min_z = req.start_z.min(req.end_z) - margin;
+    let max_z = req.start_z.max(req.end_z) + margin;
+    let bw = (max_x - min_x + 1).clamp(7, 192) as u16;
+    let bd = (max_z - min_z + 1).clamp(7, 192) as u16;
+    let box_origin = [min_x, req.start_y.min(req.end_y), min_z];
+
+    let (off_opt, wat_opt) = sample_terrain_grid_on_client(host, box_origin, bw, bd);
+    let cells = usize::from(bw) * usize::from(bd);
+    let offsets = off_opt.unwrap_or_else(|| vec![0; cells]);
+    let waters = wat_opt.unwrap_or_else(|| vec![0; cells]);
+
+    let bp = crate::gen_road::generate_road_connector(&req, &offsets, &waters, box_origin, bw, bd);
+    let (bom_total, bom_list) = bp.material_breakdown();
+    let surv_cost = crate::gen_common::compute_blueprint_survival_cost(host, &bp);
+    let fp = blueprint_block_hash(&bp);
+
+    with_state(|st| {
+        if let Some(prev) = undo_snap {
+            push_client_undo(st, prev);
+        }
+        st.dimension = req.dimension.clone();
+        st.last_pinned_origin = Some(box_origin);
+        st.pinned_road_bp = Some((req.clone(), bp.clone()));
+        st.show_preview_box = true;
+        st.bp_cache_key = None;
+        st.cached_bp = Some(bp);
+        st.cached_bp_fp = fp;
+        st.preview_total_blocks = bom_total;
+        st.preview_bom = bom_list;
+        st.survival_bom = surv_cost.items;
+        st.survival_needs_water_bucket = surv_cost.needs_water_bucket;
+        st.survival_cost_bp_fp = fp;
+        st.world_mask_key = None;
+        st.preview_key = None;
+        st.undo_count = st.client_undo_stack.len();
+        st.redo_count = st.client_redo_stack.len();
+
+        let surv_sfx = format_local_survival_suffix(st, st.lang);
+        let (u, r) = (st.undo_count, st.redo_count);
+        st.status = match st.lang {
+            UiLang::En => format!(
+                "Pinned 3D road ({bom_total} bl, width {}){surv_sfx} [undo {u}/{MAX_CLIENT_HISTORY} | redo {r}/{MAX_CLIENT_HISTORY}]",
+                req.road_width
+            ),
+            UiLang::Ru => format!(
+                "3D-макет дороги ({bom_total} бл., шир. {}){surv_sfx} [отмен {u}/{MAX_CLIENT_HISTORY} | возвр. {r}/{MAX_CLIENT_HISTORY}]",
+                req.road_width
+            ),
+        };
+        st.dirty = true;
+    });
+}
+
+fn apply_local_reroll(host: &dyn ClientHost) {
+    enum RerollTarget {
+        Road(RoadConnectRequest, ClientPreviewSnapshot),
+        Build(BuildRequest, ClientPreviewSnapshot),
+    }
+
+    let millis = host.millis();
+    let target = with_state(|st| {
+        let prev_snap = snapshot_from_state(st, st.pinned_road_bp.as_ref().map(|(r, _)| r.clone()));
+        push_seed_history(st, st.seed);
+        st.build_seq = st.build_seq.wrapping_add(1);
+        st.seed = crate::noise::fresh_entropy(st.build_seq, millis);
+        st.seed_text = st.seed.to_string();
+        sync_palette_from_ui(st);
+        if let Some((mut road_req, _)) = st.pinned_road_bp.as_ref().map(|(r, _)| r.clone()).map(|r| (r, ())) {
+            road_req.seed = st.seed as i64;
+            road_req.style = st.style;
+            road_req.road_width = st.road_width;
+            road_req.auto_bridge = st.road_auto_bridge;
+            road_req.palette = st.palette.clone();
+            return RerollTarget::Road(road_req, prev_snap);
+        }
+        if st.origin.is_none() && st.last_pinned_origin.is_none() {
+            compute_origin_in_front(host, st);
+        }
+        let origin = st.last_pinned_origin.or(st.origin).unwrap_or([0, 64, 0]);
+        st.origin = Some(origin);
+        let req = BuildRequest {
+            dimension: st.dimension.clone(),
+            origin_x: origin[0],
+            origin_y: origin[1],
+            origin_z: origin[2],
+            width: st.width,
+            depth: st.depth,
+            height: st.height,
+            category: st.category,
+            style: st.style,
+            facing: st.facing,
+            noise_level: st.noise_level,
+            seed: st.seed as i64,
+            description: effective_description(st),
+            adapt_terrain: st.adapt_terrain,
+            air_only: st.air_only,
+            wear_pct: st.wear_pct,
+            overgrowth_pct: st.overgrowth_pct,
+            biome_hint: if st.use_biome_auto {
+                st.detected_biome.clone()
+            } else {
+                String::new()
+            },
+            palette: st.palette.clone(),
+            living_decor: st.living_decor,
+            spawn_npcs: st.spawn_npcs,
+            blend_radius: if st.adapt_terrain { st.blend_radius } else { 0 },
+        };
+        RerollTarget::Build(req, prev_snap)
+    });
+
+    match target {
+        RerollTarget::Road(rr, prev) => apply_local_pin_road(host, rr, Some(prev)),
+        RerollTarget::Build(br, prev) => apply_local_pin_build(host, br, Some(prev)),
+    }
+}
+
+fn apply_local_history_step(host: &dyn ClientHost, is_undo: bool) {
+    enum RestoreTarget {
+        Road(RoadConnectRequest),
+        Build(BuildRequest),
+        Unpinned,
+        Empty,
+    }
+
+    let step = with_state(|st| {
+        let popped = if is_undo {
+            st.client_undo_stack.pop()
+        } else {
+            st.client_redo_stack.pop()
+        };
+        let Some(target_snap) = popped else {
+            st.status = match (is_undo, st.lang) {
+                (true, UiLang::En) => "Local undo history is empty.".into(),
+                (true, UiLang::Ru) => "Локальная история отмены пуста.".into(),
+                (false, UiLang::En) => "Nothing to redo.".into(),
+                (false, UiLang::Ru) => "Возвращать нечего.".into(),
+            };
+            st.dirty = true;
+            return RestoreTarget::Empty;
+        };
+
+        let cur_snap =
+            snapshot_from_state(st, st.pinned_road_bp.as_ref().map(|(r, _)| r.clone()));
+        if is_undo {
+            if st.client_redo_stack.len() >= MAX_CLIENT_HISTORY {
+                st.client_redo_stack.remove(0);
+            }
+            st.client_redo_stack.push(cur_snap);
+        } else {
+            if st.client_undo_stack.len() >= MAX_CLIENT_HISTORY {
+                st.client_undo_stack.remove(0);
+            }
+            st.client_undo_stack.push(cur_snap);
+        }
+
+        restore_snapshot_to_state(st, &target_snap);
+        st.undo_count = st.client_undo_stack.len();
+        st.redo_count = st.client_redo_stack.len();
+
+        if let Some(rr) = target_snap.road_req.clone() {
+            RestoreTarget::Road(rr)
+        } else if target_snap.was_pinned {
+            RestoreTarget::Build(build_request_from_snapshot(&target_snap, st.spawn_npcs))
+        } else {
+            let (u, r) = (st.undo_count, st.redo_count);
+            st.status = match st.lang {
+                UiLang::En => format!(
+                    "Unpinned 3D hologram [undo {u}/{MAX_CLIENT_HISTORY} | redo {r}/{MAX_CLIENT_HISTORY}]"
+                ),
+                UiLang::Ru => format!(
+                    "Закрепление снято [отмен {u}/{MAX_CLIENT_HISTORY} | возвр. {r}/{MAX_CLIENT_HISTORY}]"
+                ),
+            };
+            RestoreTarget::Unpinned
+        }
+    });
+
+    match step {
+        RestoreTarget::Road(rr) => apply_local_pin_road(host, rr, None),
+        RestoreTarget::Build(br) => apply_local_pin_build(host, br, None),
+        RestoreTarget::Unpinned | RestoreTarget::Empty => {}
+    }
+}
+
+fn apply_local_undo(host: &dyn ClientHost) {
+    apply_local_history_step(host, true);
+}
+
+fn apply_local_redo(host: &dyn ClientHost) {
+    apply_local_history_step(host, false);
+}
+
+pub fn register_client_commands(event: &mut RegisterClientCommandsEvent<'_>) {
+    for usage in [
+        "buildgen",
+        "buildgen help",
+        "buildgen toggle",
+        "buildgen status",
+        "buildgen clear",
+        "buildgen lang <lang:word>",
+        "buildgen preset <name:text>",
+        "buildgen generate [description:text]",
+        "buildgen size <width:integer> <depth:integer> <height:integer>",
+        "buildgen road [width:integer]",
+        "buildgen connect [width:integer]",
+        "buildgen reroll",
+        "buildgen undo",
+        "buildgen redo",
+    ] {
+        event.commands.push(Command::new(usage));
+    }
+}
+
+fn send_local_chat(host: &mut dyn ClientHost, msg: String) {
+    let _ = host.chat_line(Text::literal(format!("[Building Generator] {msg}")));
+}
+
+pub fn handle_client_command(host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
+    let raw = event.command.trim();
+    let rest = if raw.eq_ignore_ascii_case("buildgen") {
+        ""
+    } else if let Some(tail) = raw
+        .strip_prefix("buildgen ")
+        .or_else(|| raw.strip_prefix("buildgen\t"))
+    {
+        tail.trim()
+    } else {
+        return Flow::Continue;
+    };
+
+    let mut parts = rest.splitn(2, char::is_whitespace);
+    let sub = parts.next().unwrap_or("").trim().to_ascii_lowercase();
+    let arg = parts.next().unwrap_or("").trim();
+
+    match sub.as_str() {
+        "" | "toggle" | "gui" | "menu" => {
+            if host.mod_screen() == Some(SCREEN_ID) {
+                host.mod_screen_close(SCREEN_ID);
+            } else {
+                with_state(|st| {
+                    if st.origin.is_none() {
+                        compute_origin_in_front(host, st);
+                    }
+                    st.dirty = true;
+                });
+                host.mod_screen_open(SCREEN_ID);
+            }
+        }
+        "help" | "?" => {
+            let lang = with_state(|st| st.lang);
+            let lines = match lang {
+                UiLang::En => vec![
+                    "Client Stealth v0.8.0 (zero packets/detection on servers):".to_owned(),
+                    "  /buildgen [toggle] — Open/close 3D Hologram GUI (or F8)".to_owned(),
+                    "  /buildgen preset <name|list> — Select architecture preset".to_owned(),
+                    "  /buildgen size <w> <d> <h> — Set bounds (7..96 x 7..96 x 5..48)".to_owned(),
+                    "  /buildgen generate [desc] — Pin 3D hologram & check BOM locally".to_owned(),
+                    "  /buildgen road [3..9] — Start 2-point local Road/Bridge 3D preview".to_owned(),
+                    "  /buildgen reroll | undo | redo — 5-step local variant history".to_owned(),
+                    "  /buildgen clear | status | lang <en|ru>".to_owned(),
+                ],
+                UiLang::Ru => vec![
+                    "Локальный клиентский режим v0.8.0 (сервер не видит мод):".to_owned(),
+                    "  /buildgen [toggle] — Открыть/скрыть 3D меню (или F8)".to_owned(),
+                    "  /buildgen preset <имя|list> — Выбрать пресет постройки".to_owned(),
+                    "  /buildgen size <ш> <г> <в> — Размер (7..96 x 7..96 x 5..48)".to_owned(),
+                    "  /buildgen generate [описание] — Закрепить 3D-макет и смету".to_owned(),
+                    "  /buildgen road [3..9] — Выделить 2 точки для 3D-превью дороги".to_owned(),
+                    "  /buildgen reroll | undo | redo — История макетов (до 5 шагов)".to_owned(),
+                    "  /buildgen clear | status | lang <en|ru>".to_owned(),
+                ],
+            };
+            for line in lines {
+                send_local_chat(host, line);
+            }
+        }
+        "status" => {
+            let msg = with_state(|st| {
+                let pos = st
+                    .last_pinned_origin
+                    .or(st.origin)
+                    .map_or_else(|| "unset".to_owned(), |p| format!("[{}, {}, {}]", p[0], p[1], p[2]));
+                let surv_sfx = format_local_survival_suffix(st, st.lang);
+                match st.lang {
+                    UiLang::En => format!(
+                        "CLIENT 3D | {} ({}) {}x{}x{} @ {pos} | {} bl{surv_sfx} | undo {}/{} redo {}/{}",
+                        st.category.label(UiLang::En),
+                        st.style.label(UiLang::En),
+                        st.width,
+                        st.depth,
+                        st.height,
+                        st.preview_total_blocks,
+                        st.undo_count,
+                        MAX_CLIENT_HISTORY,
+                        st.redo_count,
+                        MAX_CLIENT_HISTORY,
+                    ),
+                    UiLang::Ru => format!(
+                        "КЛИЕНТ 3D | {} ({}) {}x{}x{} @ {pos} | {} бл.{surv_sfx} | отмен {}/{} возвр. {}/{}",
+                        st.category.label_ru(),
+                        st.style.label_ru(),
+                        st.width,
+                        st.depth,
+                        st.height,
+                        st.preview_total_blocks,
+                        st.undo_count,
+                        MAX_CLIENT_HISTORY,
+                        st.redo_count,
+                        MAX_CLIENT_HISTORY,
+                    ),
+                }
+            });
+            send_local_chat(host, msg);
+        }
+        "clear" => {
+            let msg = with_state(|st| {
+                st.world_select = WorldSelectMode::Inactive;
+                st.show_preview_box = false;
+                st.show_frame_box = false;
+                st.saved_overlay_vis = None;
+                st.pinned_road_bp = None;
+                st.last_pinned_origin = None;
+                st.dirty = true;
+                tr(
+                    st.lang,
+                    "Cleared local 3D hologram & frame.",
+                    "Локальный 3D-макет и рамка скрыты.",
+                )
+                .to_owned()
+            });
+            send_local_chat(host, msg);
+        }
+        "lang" => {
+            let msg = with_state(|st| {
+                let next = match arg.to_ascii_lowercase().as_str() {
+                    "ru" | "rus" | "russian" | "рус" => Some(UiLang::Ru),
+                    "en" | "eng" | "english" | "англ" => Some(UiLang::En),
+                    _ => None,
+                };
+                if let Some(l) = next {
+                    apply_ui_lang(st, l, false);
+                    st.status.clone()
+                } else {
+                    tr(st.lang, "Usage: /buildgen lang <en|ru>", "Использование: /buildgen lang <en|ru>").to_owned()
+                }
+            });
+            send_local_chat(host, msg);
+        }
+        "preset" => {
+            let msg = with_state(|st| {
+                if arg.is_empty() || arg.eq_ignore_ascii_case("list") {
+                    let preview_names: Vec<&str> =
+                        CLI_PRESETS.iter().take(12).map(|p| p.0).collect();
+                    return match st.lang {
+                        UiLang::En => format!(
+                            "{} presets available (first 12: {}). Use /buildgen preset <name>",
+                            CLI_PRESETS.len(),
+                            preview_names.join(", ")
+                        ),
+                        UiLang::Ru => format!(
+                            "Доступно {} пресетов (первые 12: {}). Введите /buildgen preset <имя>",
+                            CLI_PRESETS.len(),
+                            preview_names.join(", ")
+                        ),
+                    };
+                }
+                if let Some(p) = find_cli_preset(arg) {
+                    let idx = CLI_PRESETS.iter().position(|x| x.0 == p.0).unwrap_or(0);
+                    apply_preset_by_idx(st, idx);
+                    st.dirty = true;
+                    format!(
+                        "{}: {}",
+                        CLI_PRESETS[idx].0,
+                        cli_preset_desc(idx, st.lang)
+                    )
+                } else {
+                    match st.lang {
+                        UiLang::En => format!("Unknown preset '{arg}'. Try /buildgen preset list"),
+                        UiLang::Ru => format!("Пресет '{arg}' не найден. Введите /buildgen preset list"),
+                    }
+                }
+            });
+            send_local_chat(host, msg);
+        }
+        "size" => {
+            let nums: Vec<u16> = arg
+                .split_whitespace()
+                .filter_map(|s| s.parse::<u16>().ok())
+                .collect();
+            let msg = with_state(|st| {
+                if nums.len() >= 3 {
+                    st.width = nums[0].clamp(7, 96);
+                    st.depth = nums[1].clamp(7, 96);
+                    st.height = nums[2].clamp(5, 48);
+                    st.pinned_road_bp = None;
+                    st.preview_key = None;
+                    st.dirty = true;
+                    match st.lang {
+                        UiLang::En => format!("Size updated: {}x{}x{}", st.width, st.depth, st.height),
+                        UiLang::Ru => format!("Размер обновлён: {}x{}x{}", st.width, st.depth, st.height),
+                    }
+                } else {
+                    tr(
+                        st.lang,
+                        "Usage: /buildgen size <width> <depth> <height>",
+                        "Использование: /buildgen size <ширина> <глубина> <высота>",
+                    )
+                    .to_owned()
+                }
+            });
+            send_local_chat(host, msg);
+        }
+        "generate" | "pin" => {
+            let millis = host.millis();
+            let (req, prev_snap) = with_state(|st| {
+                let prev =
+                    snapshot_from_state(st, st.pinned_road_bp.as_ref().map(|(r, _)| r.clone()));
+                if !arg.is_empty() {
+                    st.description = arg.to_owned();
+                    st.palette_manual = false;
+                }
+                if st.auto_seed {
+                    push_seed_history(st, st.seed);
+                    st.build_seq = st.build_seq.wrapping_add(1);
+                    st.seed = crate::noise::fresh_entropy(st.build_seq, millis);
+                    st.seed_text = st.seed.to_string();
+                }
+                sync_palette_from_ui(st);
+                if st.origin.is_none() {
+                    compute_origin_in_front(host, st);
+                }
+                let origin = st.origin.unwrap_or([0, 64, 0]);
+                let dim = host
+                    .camera()
+                    .map_or_else(|| st.dimension.clone(), |c| c.dimension.clone());
+                let req = BuildRequest {
+                    dimension: dim,
+                    origin_x: origin[0],
+                    origin_y: origin[1],
+                    origin_z: origin[2],
+                    width: st.width,
+                    depth: st.depth,
+                    height: st.height,
+                    category: st.category,
+                    style: st.style,
+                    facing: st.facing,
+                    noise_level: st.noise_level,
+                    seed: st.seed as i64,
+                    description: effective_description(st),
+                    adapt_terrain: st.adapt_terrain,
+                    air_only: st.air_only,
+                    wear_pct: st.wear_pct,
+                    overgrowth_pct: st.overgrowth_pct,
+                    biome_hint: if st.use_biome_auto {
+                        st.detected_biome.clone()
+                    } else {
+                        String::new()
+                    },
+                    palette: st.palette.clone(),
+                    living_decor: st.living_decor,
+                    spawn_npcs: st.spawn_npcs,
+                    blend_radius: if st.adapt_terrain { st.blend_radius } else { 0 },
+                };
+                (req, prev)
+            });
+            apply_local_pin_build(host, req, Some(prev_snap));
+            let msg = with_state(|st| st.status.clone());
+            send_local_chat(host, msg);
+        }
+        "road" | "connect" => {
+            let repin_existing = with_state(|st| {
+                let prev =
+                    snapshot_from_state(st, st.pinned_road_bp.as_ref().map(|(r, _)| r.clone()));
+                if let Ok(rw) = arg.parse::<u8>() {
+                    st.road_width = rw.clamp(3, 9);
+                }
+                if let Some((mut existing, _)) = st.pinned_road_bp.as_ref().cloned() {
+                    existing.road_width = st.road_width;
+                    existing.style = st.style;
+                    existing.auto_bridge = st.road_auto_bridge;
+                    existing.palette = st.palette.clone();
+                    return Some((existing, prev));
+                }
+                None
+            });
+            if let Some((rr, prev)) = repin_existing {
+                apply_local_pin_road(host, rr, Some(prev));
+                let msg = with_state(|st| st.status.clone());
+                send_local_chat(host, msg);
+            } else {
+                host.mod_screen_close(SCREEN_ID);
+                let msg = with_state(|st| {
+                    st.world_select = WorldSelectMode::PickingRoadStart;
+                    st.road_preview_cache = None;
+                    st.aimed_block = current_aim_block(host);
+                    match st.lang {
+                        UiLang::En => format!(
+                            "Road mode (width {}): click Start then End block in the world to pin 3D road preview.",
+                            st.road_width
+                        ),
+                        UiLang::Ru => format!(
+                            "Режим дороги (ширина {}): кликните по началу и концу в мире для 3D-макета.",
+                            st.road_width
+                        ),
+                    }
+                });
+                send_local_chat(host, msg);
+            }
+        }
+        "reroll" => {
+            apply_local_reroll(host);
+            let msg = with_state(|st| st.status.clone());
+            send_local_chat(host, msg);
+        }
+        "undo" => {
+            apply_local_undo(host);
+            let msg = with_state(|st| st.status.clone());
+            send_local_chat(host, msg);
+        }
+        "redo" => {
+            apply_local_redo(host);
+            let msg = with_state(|st| st.status.clone());
+            send_local_chat(host, msg);
+        }
+        _ => {
+            let msg = with_state(|st| match st.lang {
+                UiLang::En => format!("Unknown subcommand '{sub}'. Try /buildgen help"),
+                UiLang::Ru => format!("Неизвестная подкоманда '{sub}'. Введите /buildgen help"),
+            });
+            send_local_chat(host, msg);
+        }
+    }
+
+    Flow::Cancel
 }
 
 #[cfg(test)]
@@ -6982,4 +7971,105 @@ pub(crate) fn test_audit_menu_tooltips() {
         assert_has_tip(&scr_bom, hb.bom_up_btn.unwrap(), "bom_up_btn");
         assert_has_tip(&scr_bom, hb.bom_down_btn.unwrap(), "bom_down_btn");
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_reset_and_seed_client_state(lang: UiLang) {
+    with_state(|st| {
+        *st = ClientUiState::default();
+        st.lang = lang;
+        st.lang_loaded = true;
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn test_client_stealth_snapshot() -> (
+    bool,
+    Option<[i32; 3]>,
+    Option<[i32; 3]>,
+    usize,
+    usize,
+    usize,
+    u64,
+    bool,
+    bool,
+    String,
+) {
+    with_state(|st| {
+        (
+            use_server_transport(),
+            st.origin,
+            st.last_pinned_origin,
+            st.preview_total_blocks,
+            st.undo_count,
+            st.redo_count,
+            st.seed,
+            st.pinned_road_bp.is_some(),
+            st.show_preview_box,
+            st.status.clone(),
+        )
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn test_pin_road_2pts_local(
+    host: &dyn ClientHost,
+    start: [i32; 3],
+    end: [i32; 3],
+    width: u8,
+) {
+    let (req, prev_snap) = with_state(|st| {
+        let prev = snapshot_from_state(st, st.pinned_road_bp.as_ref().map(|(r, _)| r.clone()));
+        let req = RoadConnectRequest {
+            dimension: st.dimension.clone(),
+            start_x: start[0],
+            start_y: start[1],
+            start_z: start[2],
+            end_x: end[0],
+            end_y: end[1],
+            end_z: end[2],
+            road_width: width.clamp(3, 9),
+            auto_bridge: st.road_auto_bridge,
+            style: st.style,
+            seed: st.seed as i64,
+            air_only: st.air_only,
+            blend_radius: st.blend_radius,
+            living_decor: st.living_decor,
+            spawn_npcs: st.spawn_npcs,
+            biome_hint: if st.use_biome_auto {
+                st.detected_biome.clone()
+            } else {
+                String::new()
+            },
+            palette: st.palette.clone(),
+        };
+        (req, prev)
+    });
+    apply_local_pin_road(host, req, Some(prev_snap));
+}
+
+#[cfg(test)]
+pub(crate) fn test_build_preview_mesh_local(host: &dyn ClientHost) -> (usize, usize) {
+    with_state(|st| {
+        let rbox = st
+            .pinned_road_bp
+            .as_ref()
+            .map(|(_, bp)| (bp.origin, bp.width, bp.depth, bp.height));
+        let eff = effective_preview_box(
+            st.world_select,
+            st.aimed_block,
+            st.origin,
+            st.width,
+            st.depth,
+            st.height,
+            rbox,
+        );
+        if let Some((bmin, _, ew, ed, eh)) = eff {
+            let (q, l, _) =
+                ensure_preview_data(Some(host), Some(bmin), st, ew, ed, eh, 12_000, 12_000);
+            (q.len(), l.len())
+        } else {
+            (0, 0)
+        }
+    })
 }

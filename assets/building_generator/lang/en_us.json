@@ -1,4 +1,4 @@
 {
   "mod.building_generator.name": "Building Generator",
-  "mod.building_generator.description": "Bilingual (EN/RU) procedural architecture mod for Creative & Survival Fair-Play servers: 4-tab F8 UI with 1s hover tooltips, live 3D hologram & readiness BOM, Living Interiors 2.0, walkable upper floors, anti-floating BFS, style-tied 2-point roads, 73 themes, 88 presets, 14 categories, anti-dupe BGH2 Undo/Redo, and building_generator.toml server config."
+  "mod.building_generator.description": "Client-only stealth (side = \"client\", zero server packets) bilingual (EN/RU) 3D architecture schematic & Fair-Play Survival helper for Horizon servers: live 3D hologram preview, PIN 3D with 5-step local Undo/Redo & Reroll, Survival BOM readiness, style-tied 2-point road previews, local biome detection, 73 themes, 88 presets, and 14 categories."
 }

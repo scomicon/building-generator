@@ -19,19 +19,21 @@ mod gen_settlement;
 mod gen_weathering;
 pub mod generator;
 pub mod model;
-pub mod network;
 pub mod noise;
 pub mod parser;
 pub mod persist;
+pub mod presets;
+#[cfg(test)]
+pub mod network;
+#[cfg(test)]
 pub mod server_builder;
 
 use mod_api::{
-    self, ClientHost, ClientTickPreEvent, Flow, Hooks, InputKeyEvent, MouseButtonPreEvent,
-    RegisterCommandsEvent, Registrar, RegistrationContext, RenderGuiPostEvent, RunModCommandEvent,
-    ScheduledTaskEvent, ScreenCharTypedPreEvent, ScreenKeyPressedPreEvent,
-    ScreenMouseButtonPressedPreEvent, ScreenMouseButtonReleasedPreEvent,
-    ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent, ScreenRenderPostEvent, ServerHost,
-    SubmitCustomGeometryEvent, TabCompleteEvent,
+    self, ClientHost, ClientTickPreEvent, CommandEvent, Flow, Hooks, InputKeyEvent,
+    MouseButtonPreEvent, RegisterClientCommandsEvent, RenderGuiPostEvent, ScreenCharTypedPreEvent,
+    ScreenKeyPressedPreEvent, ScreenMouseButtonPressedPreEvent,
+    ScreenMouseButtonReleasedPreEvent, ScreenMouseDraggedPreEvent, ScreenMouseScrolledPreEvent,
+    ScreenRenderPostEvent, SubmitCustomGeometryEvent,
 };
 
 #[derive(Default)]
@@ -39,24 +41,16 @@ pub struct BuildingGeneratorMod;
 
 #[mod_api::horizon_mod]
 impl Hooks for BuildingGeneratorMod {
-    fn register(&self, r: &mut dyn Registrar, _cx: &RegistrationContext) {
-        network::register_channels(r);
+    fn register_client_commands(
+        &self,
+        _host: &mut dyn ClientHost,
+        event: &mut RegisterClientCommandsEvent<'_>,
+    ) {
+        client_ui::register_client_commands(event);
     }
 
-    fn register_commands(&self, _host: &mut dyn ServerHost, event: &mut RegisterCommandsEvent<'_>) {
-        server_builder::register_commands(event);
-    }
-
-    fn run_mod_command(&self, host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) -> Flow {
-        server_builder::handle_command(host, event)
-    }
-
-    fn tab_complete(&self, _host: &mut dyn ServerHost, event: &mut TabCompleteEvent<'_>) {
-        server_builder::tab_complete(event);
-    }
-
-    fn scheduled_task(&self, host: &mut dyn ServerHost, event: &mut ScheduledTaskEvent<'_>) {
-        server_builder::process_scheduled_task(host, event);
+    fn command(&self, host: &mut dyn ClientHost, event: &mut CommandEvent<'_>) -> Flow {
+        client_ui::handle_client_command(host, event)
     }
 
     fn input_key(&self, host: &mut dyn ClientHost, event: &mut InputKeyEvent<'_>) {
@@ -167,6 +161,14 @@ mod tests {
         execute_undo, find_cli_preset, handle_command,
     };
     use crate::BuildingGeneratorMod;
+
+    static SERVER_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    fn lock_server_tests() -> std::sync::MutexGuard<'static, ()> {
+        SERVER_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
 
     fn sample_request(desc: &str, seed: i64) -> BuildRequest {
         BuildRequest {
@@ -940,6 +942,8 @@ mod tests {
         world_blocks: BTreeMap<[i32; 3], BlockState>,
         air_key: BlockKey,
         sent_payloads: Vec<(String, Vec<u8>)>,
+        chat_lines: Vec<String>,
+        client_millis: std::cell::Cell<u64>,
         player_perms: HashMap<u128, u8>,
         player_creative: HashMap<u128, bool>,
         player_spectator: HashMap<u128, bool>,
@@ -974,6 +978,8 @@ mod tests {
                 world_blocks: BTreeMap::new(),
                 air_key,
                 sent_payloads: Vec::new(),
+                chat_lines: Vec::new(),
+                client_millis: std::cell::Cell::new(10_000),
                 player_perms: HashMap::new(),
                 player_creative: HashMap::new(),
                 player_spectator: HashMap::new(),
@@ -1438,7 +1444,60 @@ mod tests {
     }
 
     impl ClientHost for TestWorldHost {}
-    mod_api::impl_client_host_areas!(TestWorldHost);
+    mod_api::impl_client_host_areas!(TestWorldHost, except(network, client_input, client_view));
+
+    impl ClientInputClientHost for TestWorldHost {
+        fn playing(&self) -> bool {
+            true
+        }
+        fn millis(&self) -> u64 {
+            let cur = self.client_millis.get();
+            self.client_millis.set(cur.saturating_add(113));
+            cur
+        }
+    }
+
+    impl ClientViewClientHost for TestWorldHost {
+        fn camera(&self) -> Option<mod_api::Camera> {
+            None
+        }
+        fn client_surface_heights(
+            &self,
+            columns: &[(i32, i32)],
+            heightmap: Heightmap,
+        ) -> Result<Vec<Option<i32>>, String> {
+            <Self as WorldEditServerHost>::surface_heights(self, "minecraft:overworld", columns, heightmap)
+        }
+    }
+
+    impl NetworkClientHost for TestWorldHost {
+        fn open_chat(&mut self, _text: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn chat_line(&mut self, line: mod_api::Text) -> Result<(), mod_api::TextFormError> {
+            self.chat_lines.push(format!("{line:?}"));
+            Ok(())
+        }
+        fn send_chat(&mut self, message: &str) -> Result<(), String> {
+            self.sent_payloads
+                .push(("chat".to_owned(), message.as_bytes().to_vec()));
+            Ok(())
+        }
+        fn send_packet(
+            &mut self,
+            _packet: mod_api::ServerboundPlayPacket,
+        ) -> Result<(), mod_api::SendPacketError> {
+            self.sent_payloads
+                .push(("packet".to_owned(), Vec::new()));
+            Ok(())
+        }
+        fn disconnect(
+            &mut self,
+            _reason: Option<mod_api::Text>,
+        ) -> Result<(), mod_api::DisconnectError> {
+            Ok(())
+        }
+    }
 
     impl Backend for TestWorldHost {}
     mod_api::impl_backend_areas!(TestWorldHost, except(block_states, entities, keys, levels, players));
@@ -1516,6 +1575,14 @@ mod tests {
         }
     }
     impl LevelsBackend for TestWorldHost {
+        fn level_block(&self, _level: LevelRef, pos: [i32; 3]) -> Option<BlockKey> {
+            Some(
+                self.world_blocks
+                    .get(&pos)
+                    .map_or(self.air_key, |st| st.block()),
+            )
+        }
+
         fn level_block_state(&self, _level: LevelRef, pos: [i32; 3]) -> Option<BlockState> {
             Some(
                 self.world_blocks
@@ -1740,6 +1807,7 @@ mod tests {
 
     #[test]
     fn server_execute_build_undo_and_command_work_end_to_end() {
+        let _srv_guard = lock_server_tests();
         let entries = vec![
             ModEntry::new("building_generator", Box::new(BuildingGeneratorMod)),
             ModEntry::new("test_registry", Box::new(TestRegistryMod)),
@@ -2099,6 +2167,7 @@ mod tests {
 
     #[test]
     fn two_phase_placement_and_reroll_work_end_to_end() {
+        let _srv_guard = lock_server_tests();
         let rr = RerollRequest {
             dimension: "minecraft:overworld".into(),
         };
@@ -4586,6 +4655,7 @@ mod tests {
 
     #[test]
     fn v030_redo_air_only_bom_and_server_security_work() {
+        let _srv_guard = lock_server_tests();
         use crate::model::{RedoRequest, SetLangRequest, UiLang, UndoRequest};
         use crate::server_builder::{
             clear_rate_limit_for_test, handle_build_payload, handle_redo_payload,
@@ -5758,6 +5828,7 @@ mod tests {
 
     #[test]
     fn v060_persistent_undo_redo_survives_simulated_restart_and_world_switch() {
+        let _srv_guard = lock_server_tests();
         let entries = vec![
             ModEntry::new("building_generator", Box::new(BuildingGeneratorMod)),
             ModEntry::new("test_registry", Box::new(TestRegistryMod)),
@@ -6076,6 +6147,7 @@ mod tests {
         );
 
         // Verify air_only server builds never leave single half-doors when upper slot is obstructed.
+        let _srv_guard = lock_server_tests();
         let entries = vec![
             ModEntry::new("building_generator", Box::new(BuildingGeneratorMod)),
             ModEntry::new("test_registry", Box::new(TestRegistryMod)),
@@ -6483,6 +6555,7 @@ mod tests {
 
     #[test]
     fn v070_road_connector_auto_bridge_and_server_undo() {
+        let _srv_guard = lock_server_tests();
         use crate::gen_road::generate_road_connector;
         use crate::model::RoadConnectRequest;
         use crate::server_builder::{clear_history_memory_cache, clear_rate_limit_for_test, execute_road_connect};
@@ -6969,6 +7042,7 @@ mod tests {
 
         // 4. Server end-to-end: `/buildgen connect` inherits player's last selected style,
         //    and `/buildgen road ... <width> <style>` parses explicit style cleanly.
+        let _srv_guard = lock_server_tests();
         let entries = vec![
             ModEntry::new("building_generator", Box::new(BuildingGeneratorMod)),
             ModEntry::new("test_registry", Box::new(TestRegistryMod)),
@@ -7516,6 +7590,7 @@ mod tests {
 
     #[test]
     fn v075_survival_fair_play_and_server_anti_exploit() {
+        let _srv_guard = lock_server_tests();
         use crate::gen_common::{
             compute_blueprint_survival_cost, resolve_block_to_item_id, survival_banned_replacement,
         };
@@ -7737,6 +7812,182 @@ mod tests {
             assert_eq!(parsed_cfg.max_survival_width, 24);
             let def_cfg = load_server_config(&host);
             assert!(def_cfg.allow_survival_builds);
+        });
+    }
+
+    #[test]
+    fn v080_client_stealth_pin_history_biome_road_and_commands() {
+        // 1. Verify manifest enforces pure client-side stealth metadata.
+        let manifest = include_str!("../horizon-mod.toml");
+        assert!(
+            manifest.contains("side = \"client\""),
+            "horizon-mod.toml must declare side = \"client\" so servers never detect the mod!"
+        );
+        assert!(
+            !manifest.contains("side = \"both\""),
+            "horizon-mod.toml must not declare side = \"both\" in v0.8.0 stealth release"
+        );
+
+        // 2. Verify registered client commands all have operator level == 0.
+        let mut reg_cmds = Vec::new();
+        {
+            let mut reg_ev = mod_api::RegisterClientCommandsEvent {
+                commands: &mut reg_cmds,
+            };
+            crate::client_ui::register_client_commands(&mut reg_ev);
+        }
+        assert!(reg_cmds.iter().any(|c| c.usage == "buildgen"));
+        assert!(reg_cmds.iter().any(|c| c.usage.starts_with("buildgen preset")));
+        assert!(reg_cmds.iter().any(|c| c.usage.starts_with("buildgen road")));
+        for c in &reg_cmds {
+            assert_eq!(c.level, 0, "Client command `{}` must have level == 0", c.usage);
+        }
+
+        // 3. Exercise full local workflow against TestWorldHost with zero server blocks/packets.
+        let entries = vec![
+            ModEntry::new("building_generator", Box::new(BuildingGeneratorMod)),
+            ModEntry::new("test_registry", Box::new(TestRegistryMod)),
+        ];
+        with_mods(entries.into(), || {
+            let install_entries = vec![
+                ModEntry::new("building_generator", Box::new(BuildingGeneratorMod)),
+                ModEntry::new("test_registry", Box::new(TestRegistryMod)),
+            ];
+            mod_api::__private::part_tests::install_parts_fixture(&install_entries).unwrap();
+            let _world_phase =
+                mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+            let keys = REGISTERED_KEYS.get().unwrap().lock().unwrap().clone();
+
+            let mut host = TestWorldHost::new(keys);
+            let terrain_before = host.world_blocks.clone();
+            crate::client_ui::test_reset_and_seed_client_state(crate::model::UiLang::En);
+
+            // Unrelated commands pass straight through to vanilla/server (Flow::Continue).
+            let mut other_ev = mod_api::CommandEvent {
+                command: "say hello",
+                cancelled: false,
+            };
+            assert!(matches!(
+                crate::client_ui::handle_client_command(&mut host, &mut other_ev),
+                Flow::Continue
+            ));
+
+            // /buildgen lang ru & back to en execute purely locally (Flow::Cancel).
+            for (cmd, needle) in [
+                ("buildgen lang ru", "Язык: Русский"),
+                ("buildgen lang en", "Language: English"),
+                ("buildgen preset teahouse", "teahouse"),
+                ("buildgen size 15 15 12", "15x15x12"),
+                ("buildgen generate cozy tea", "Pinned 3D"),
+            ] {
+                let mut ev = mod_api::CommandEvent {
+                    command: cmd,
+                    cancelled: false,
+                };
+                let flow = crate::client_ui::handle_client_command(&mut host, &mut ev);
+                assert!(matches!(flow, Flow::Cancel), "{cmd} must be handled locally (Flow::Cancel)");
+                let last_chat = host.chat_lines.last().expect("Expected local chat output");
+                assert!(
+                    last_chat.contains(needle),
+                    "Chat `{last_chat}` for `{cmd}` should contain `{needle}`"
+                );
+            }
+
+            let (srv_tx, _, pinned_orig, total_bl, undo1, redo1, seed1, is_road1, show_3d, _) =
+                crate::client_ui::test_client_stealth_snapshot();
+            assert!(!srv_tx, "Default client build must have use_server_transport() == false");
+            assert!(pinned_orig.is_some(), "PIN 3D /generate must pin local hologram origin");
+            assert!(total_bl > 50, "Pinned 3D building should compute full BOM block count");
+            assert_eq!(undo1, 1);
+            assert_eq!(redo1, 0);
+            assert!(!is_road1);
+            assert!(show_3d);
+
+            // Ensure real 3D hologram quads & lines render locally without touching world_blocks.
+            let (q_cnt, l_cnt) = crate::client_ui::test_build_preview_mesh_local(&host);
+            assert!(q_cnt > 10 && l_cnt > 10, "3D hologram mesh must contain geometry");
+            assert_eq!(host.world_blocks, terrain_before, "Client mode must NEVER modify world blocks!");
+            assert!(host.sent_payloads.is_empty(), "Client mode must NEVER send packets to server!");
+
+            // Reroll variations 6 times to test seed change + 5-step Undo cap + Undo/Redo symmetry.
+            for _ in 0..6 {
+                let mut ev = mod_api::CommandEvent {
+                    command: "buildgen reroll",
+                    cancelled: false,
+                };
+                assert!(matches!(
+                    crate::client_ui::handle_client_command(&mut host, &mut ev),
+                    Flow::Cancel
+                ));
+            }
+            let (_, _, _, _, undo_capped, _, seed_after_reroll, _, _, _) =
+                crate::client_ui::test_client_stealth_snapshot();
+            assert_eq!(undo_capped, 5, "Local Undo stack must cap cleanly at 5 steps");
+            assert_ne!(seed_after_reroll, seed1);
+
+            let mut undo_ev = mod_api::CommandEvent {
+                command: "buildgen undo",
+                cancelled: false,
+            };
+            assert!(matches!(
+                crate::client_ui::handle_client_command(&mut host, &mut undo_ev),
+                Flow::Cancel
+            ));
+            let (_, _, _, _, undo_after_u, redo_after_u, seed_after_u, _, _, _) =
+                crate::client_ui::test_client_stealth_snapshot();
+            assert_eq!(undo_after_u, 4);
+            assert_eq!(redo_after_u, 1);
+            assert_ne!(seed_after_u, seed_after_reroll);
+
+            let mut redo_ev = mod_api::CommandEvent {
+                command: "buildgen redo",
+                cancelled: false,
+            };
+            assert!(matches!(
+                crate::client_ui::handle_client_command(&mut host, &mut redo_ev),
+                Flow::Cancel
+            ));
+            let (_, _, _, _, undo_after_r, redo_after_r, seed_after_r, _, _, _) =
+                crate::client_ui::test_client_stealth_snapshot();
+            assert_eq!(undo_after_r, 5);
+            assert_eq!(redo_after_r, 0);
+            assert_eq!(seed_after_r, seed_after_reroll);
+
+            // Pin 2-point Road locally + re-pin with /buildgen road 5 + verify 3D road mesh + Undo.
+            crate::client_ui::test_pin_road_2pts_local(&host, [10, 64, 10], [28, 64, 24], 3);
+            let (_, _, _, road_bl3, _, _, _, is_road3, _, _) =
+                crate::client_ui::test_client_stealth_snapshot();
+            assert!(is_road3 && road_bl3 > 0);
+            let mut rw_ev = mod_api::CommandEvent {
+                command: "buildgen road 5",
+                cancelled: false,
+            };
+            assert!(matches!(
+                crate::client_ui::handle_client_command(&mut host, &mut rw_ev),
+                Flow::Cancel
+            ));
+            let (_, _, _, road_bl5, _, _, _, is_road5, _, _) =
+                crate::client_ui::test_client_stealth_snapshot();
+            assert!(is_road5 && road_bl5 >= road_bl3);
+            let (rq, rl) = crate::client_ui::test_build_preview_mesh_local(&host);
+            assert!(rq > 0 && rl > 0, "Pinned 2-point road must render 3D hologram mesh");
+
+            // /buildgen clear hides hologram and resets pinned origin, zero network packets sent!
+            let mut clr_ev = mod_api::CommandEvent {
+                command: "buildgen clear",
+                cancelled: false,
+            };
+            assert!(matches!(
+                crate::client_ui::handle_client_command(&mut host, &mut clr_ev),
+                Flow::Cancel
+            ));
+            let (_, _, cleared_pin, _, _, _, _, is_road_clr, show_clr, _) =
+                crate::client_ui::test_client_stealth_snapshot();
+            assert!(cleared_pin.is_none());
+            assert!(!is_road_clr);
+            assert!(!show_clr);
+            assert_eq!(host.world_blocks, terrain_before);
+            assert!(host.sent_payloads.is_empty());
         });
     }
 }

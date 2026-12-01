@@ -1,19 +1,21 @@
 # Building Generator
 
-**Building Generator** (`building_generator`, `v0.7.5`) is an MIT-licensed bilingual (**English / Russian**) procedural architecture native mod for **Horizon** (Minecraft: Java Edition `26.3`, Horizon Native Mod API `0.2`) engineered for both **Creative Architects** and **Fair-Play Survival Multiplayer Servers**.
+**Building Generator** (`building_generator`, `v0.8.0`) is an MIT-licensed bilingual (**English / Russian**) procedural architecture **client-only stealth schematic mod** (`side = "client"`) for **Horizon** (Minecraft: Java Edition `26.3`, Horizon Native Mod API `0.2`).
 
-Generate detailed multi-room buildings, monuments, bridges, airship docks, castles, temples, **Multi-Level Dungeons & Mineshafts**, **Estate & Farm Compounds**, **Engineering / Agricultural / Decor** builds, and **Settlement 2.0** multi-district cities from English or Russian text prompts, world biomes, noise seeds, **Living Interiors 2.0**, **Smooth Radial Terrain Blending**, **Style-Tied 2-Point Road & Auto-Bridge Connector**, or the 88-structure catalog — complete with an interactive `F8` GUI featuring **1-second hover tooltips**, one-click **EN / RU** switching (`Lang: EN` / `Язык: RU`), **live translucent bluish 3D hologram preview**, **Survival BOM inventory readiness (`BOM: XX%` / `Missing: ON/OFF`)**, **0–100% Wear/Ruin & Overgrowth**, 30-slot block lists, two-phase construction, **world-saved persistent `BGH2` Undo/Redo**, and **Survival Fair-Play + anti-exploit server protections**.
+Because servers never receive a mod list entry (`Side::Client` omitted from `horizon:mod_list`) or payload channel declarations (`payload_handlers` disabled by default) and `/buildgen` runs 100% locally via `RegisterClientCommands` + `Command`, you can safely join any multiplayer Survival or Creative server to project, rotate, slice, budget, and inspect procedural buildings in 3D before hand-building them. *(Need automatic server-side world placement? Full server edition **v0.7.5** remains available on the [v0.7.5 Release](https://github.com/scomicon/building-generator/releases/tag/v0.7.5) and is selected directly inside Horizon Launcher / `horizon-mods` catalog.)*
+
+Generate and preview multi-room buildings, monuments, bridges, airship docks, castles, temples, **Multi-Level Dungeons & Mineshafts**, **Estate & Farm Compounds**, **Engineering / Agricultural / Decor** builds, and **Settlement 2.0** multi-district cities from English or Russian text prompts, local world biomes (`level.client_biome`), noise seeds, **Living Interiors 2.0**, **Walkable Upper Floors**, **Anti-Floating BFS**, **Style-Tied 2-Point Road & Auto-Bridge 3D Previews**, or the 88-structure catalog — complete with an interactive `F8` GUI featuring **1-second hover tooltips**, one-click **EN / RU** switching, **PIN 3D hologram preview**, **5-step local Undo / Redo & Reroll**, **Survival BOM inventory readiness (`BOM: XX%` / `Missing: ON/OFF`)**, **Colls: ON/OFF** collision highlights, and 30-slot custom palettes.
 
 ---
 
 ## Features
 
-- **Survival Fair-Play & Multiplayer Anti-Exploit (`v0.7.5`):**
-  - **1:1 Material Consumption:** Survival players pay exact item costs calculated atomically from their Main Inventory, Offhand, and (configurable) Ender Chest (`allow_survival_ender_chest`). If any item is missing, the build aborts cleanly with zero world or inventory changes, listing missing items (`Missing: ...`). Early-game friendly fallback automatically substitutes `dirt` when lacking Silk Touch `grass_block` (consuming player `dirt`).
-  - **Zero Free Wealth or Grievable Blocks:** Automatically strips free chest/barrel/furnace loot tables, free entity/NPC/livestock spawning, free readable lectern books, banner patterns, naturally-generated ores (`*_ore`, `ancient_debris`), bedrock, barriers, spawners, vaults, portals, and command/structure blocks in Survival.
-  - **World, Claim & Block Protection:** Enforces Adventure/Spectator denial, spawn/claim checks (`may_build`, `may_use_item_at`), configurable max reach distance, max bounding box & volume limits, cooldowns, and skips overwriting existing Bedrock, Obsidian, End Portal Frames, Ores, and storage containers.
-  - **Anti-Dupe Persistent Undo/Redo (`BGH2`):** World-saved Undo snapshots refund and restore **only untouched matching blocks** (never duplicating manually mined blocks or destroying non-empty player-used containers) within the configurable time window (`max_survival_undo_seconds`). Survival Redo re-verifies and deducts items before re-placing.
-  - **Live Survival HUD & BOM Check:** Top header mode badge (`CREATIVE` / `SURVIVAL ✓` / `SURVIVAL` / `NO SURV`), live readiness percentage button (`BOM: XX%`), `Missing: ON/OFF` shortage filter, per-item green/red `Have / Need` counters, Water Bucket readiness check, and `>MAX` server cap warning.
+- **Client-Only Stealth Mode (`v0.8.0` — Invisible on Multiplayer Servers):**
+  - **Zero Server Detection:** Declared with `side = "client"` and zero `payload_handlers`, so Horizon omits it from client-server mod negotiation (`horizon:mod_list`) and payload channel offers (`horizon:payloads`).
+  - **100% Local World Reads & Chat:** Reads client chunks/heightmaps, biome hints (`client_biome`), player inventory, and client-side commands (`/buildgen ...` with `Flow::Cancel`) without placing or editing any server block or sending any network packet.
+  - **PIN 3D & 5-Step Local Undo/Redo (`PIN 3D` / `МАКЕТ 3D`):** Click `PIN 3D` (or press `Enter` in `Move 3D` or `/buildgen generate`) to lock a 3D hologram in the world, cycle variants via `Reroll` (`Заново`), revert up to 5 previous designs/positions via `Undo` / `Redo`, or clear via `/buildgen clear`.
+  - **Local 2-Point Road & Auto-Bridge 3D Preview:** Pick Start & End blocks (`Pick Start` -> `Pick End`, or `/buildgen road [3..9]`) to pin a terrain-adapted, style-matched 3D road/bridge hologram locally without touching server blocks.
+  - **Live Survival BOM & HUD Readiness:** Top header mode badge (`CLIENT 3D` / `CLIENT • SURV ✓` / `CLIENT • SURV`), live readiness percentage button (`BOM: XX%`), `Missing: ON/OFF` shortage filter, per-item green/red `Have / Need` counters, and Water Bucket check help you gather exact materials before building by hand.
 - **Structural Integrity & Navigation (`v0.7.1`, `v0.7.4`):**
   - **Connected-Component Anti-Floating BFS (`v0.7.1`):** Automatically prunes disconnected floating clusters across buildings, settlements, engawa decks, ruins, and spaced streetlamps, and anchors steep-slope edges cleanly.
   - **Walkable Multi-Floor Guarantee (`v0.7.4`):** Automatically verifies and opens stairwell/corridor/balcony connectivity across upper floors so elevated entrances and upper rooms are always reachable on foot.
@@ -42,57 +44,37 @@ Generate detailed multi-room buildings, monuments, bridges, airship docks, castl
 
 ---
 
-## Server Configuration (`config/building_generator.toml`)
+## Server Edition (`v0.7.5` / `--features server`)
 
-Generated automatically on first load inside your world/server `config/building_generator.toml` directory and hot-reloadable with `/buildgen reload`:
-
-```toml
-allow_survival_builds = true         # Allow non-OP Survival players to generate builds using their own items
-allow_survival_undo = true           # Allow anti-dupe Survival Undo/Redo (refunding untouched blocks)
-allow_survival_roads = true          # Allow Survival 2-point roads/bridges
-allow_survival_ender_chest = true    # Allow pulling & refunding materials from Ender Chest
-allow_survival_excavation = true     # Allow clearing non-protected terrain blocks inside footprint
-forbid_survival_ores_and_loot = true # Strip chests' loot, NPCs, ores, books, banner patterns & special blocks
-creative_requires_op = true          # Require OP level 2+ for free Creative placements
-max_survival_width = 48              # Max Survival build width (7..96)
-max_survival_depth = 48              # Max Survival build depth (7..96)
-max_survival_height = 32             # Max Survival build height (5..48)
-max_survival_blocks = 8192           # Max non-air blocks placed per Survival build
-max_survival_reach = 64              # Max Euclidean reach distance (blocks) from player to build box
-max_survival_road_span = 80          # Max X/Z span per Survival road segment
-max_survival_undo_seconds = 600      # Expiry window (seconds) for Survival Undo
-survival_cooldown_seconds = 3        # Per-player cooldown between Survival builds
-```
+The default `v0.8.0` `.hmod` builds with `side = "client"` and zero server channels so multiplayer servers cannot detect or block it. If you run your own singleplayer world or trusted server and want automatic block placement, Ender Chest withdrawal, `BGH2` disk Undo/Redo, and `config/building_generator.toml`, install **v0.7.5** from the [v0.7.5 Release](https://github.com/scomicon/building-generator/releases/tag/v0.7.5).
 
 ---
 
-## Commands
+## Client Commands (`v0.8.0`)
 
-| Command | Permission | Description |
-|---|---|---|
-| `/buildgen` | All | Open the interactive mod menu (or press `F8`) |
-| `/buildgen status` | All | Show active build mode (Creative Free vs Survival Fair-Play) & server Survival limits |
-| `/buildgen lang <en\|ru>` | All | Switch GUI & chat feedback language between English (`en`) and Russian (`ru`) |
-| `/buildgen preset <name>` | OP 2+ (Creative) / All (Survival)* | Instantly build any of the 88 presets (Tab completion & EN/RU lookup) |
-| `/buildgen generate <text>` | OP 2+ (Creative) / All (Survival)* | Generate a building from an EN/RU prompt in front of you |
-| `/buildgen size <w> <d> <h> <text>` | OP 2+ (Creative) / All (Survival)* | Generate with explicit dimensions (`7..96 × 7..96 × 5..48`, capped in Survival) |
-| `/buildgen road <x1> <z1> <x2> <z2> [width] [style]` | OP 2+ (Creative) / All (Survival)* | Build a style-matched, terrain-smoothed road with automatic bridges |
-| `/buildgen connect` | OP 2+ (Creative) / All (Survival)* | Connect your current position to the last build origin with a styled road |
-| `/buildgen reroll` | OP 2+ (Creative) / All (Survival)* | Undo last build and regenerate with a fresh seed (disabled cleanly when disallowed) |
-| `/buildgen undo` | OP 2+ (Creative) / All (Survival)* | Revert your last build (anti-dupe block verification & item refund in Survival) |
-| `/buildgen redo` | OP 2+ (Creative) / All (Survival)* | Re-apply the last undone edit (re-deducting items in Survival) |
-| `/buildgen reload` | OP 2+ | Reload `config/building_generator.toml` live without restarting the server |
-| `/buildgen help` | All | Show command and keybind summary |
+All `/buildgen` commands run purely client-side (`RegisterClientCommands`, `Flow::Cancel`) and never transmit anything to servers:
 
-\* *When `allow_survival_builds = true` in `building_generator.toml`, Survival players may build within limits using their own inventory items (Adventure & Spectator are always denied). When `creative_requires_op = true`, free Creative building requires OP level 2+.*
+| Command | Description |
+|---|---|
+| `/buildgen` or `/buildgen toggle` | Open or close the interactive `F8` 3D Hologram GUI |
+| `/buildgen preset <name\|list>` | Load any of the 88 presets (or list names) into the local 3D preview |
+| `/buildgen size <w> <d> <h>` | Set bounds (`7..96 × 7..96 × 5..48`) for the local 3D preview |
+| `/buildgen generate [text]` | Pin the 3D hologram locally at current/front position & update BOM |
+| `/buildgen road [3..9]` | Enter 2-point local Road/Auto-Bridge 3D preview mode (or resize active road preview) |
+| `/buildgen reroll` | Pin a fresh seed variation at the same spot (pushes prior state to Undo) |
+| `/buildgen undo` / `/buildgen redo` | Step back/forward through up to 5 local pinned 3D variants or road previews |
+| `/buildgen clear` | Clear the active 3D hologram and frame (`H` toggles visibility too) |
+| `/buildgen status` | Print current local 3D dimensions, pinned coordinates, BOM count & Undo/Redo counts |
+| `/buildgen lang <en\|ru>` | Switch UI, tooltips, catalog, BOM & local chat language (`en` / `ru`) |
+| `/buildgen help` | Show client command summary in local chat |
 
 ---
 
 ## Installation
 
 ### From Release (`.hmod`)
-1. Download `building_generator-0.7.5.hmod` from the release artifacts.
-2. Place it in your Horizon instance's `horizon-native-mods/` (or `horizon-mods/`) folder, or add it via the Horizon Launcher Native Mods tab.
+1. Download `building_generator-0.8.0.hmod` from the release artifacts.
+2. Place it in your Horizon instance's `horizon-native-mods/` (or `horizon-mods/`) folder, or install via Horizon Launcher (`scomicon/horizon-mods`).
 3. Rebuild the instance with native code trusted (`--trust-native-code`) in Horizon Launcher:
    ```sh
    horizon-launcher native-build --instance horizon --trust-native-code
@@ -108,7 +90,7 @@ horizon-launcher native-build . --instance horizon --trust-native-code
 ## Requirements & Compatibility
 
 - **Minecraft:** Java Edition `26.3` (Horizon Rust)
-- **Horizon API:** `0.2`, `side = "both"`, `capabilities = ["registries"]`
+- **Horizon API:** `0.2`, `side = "client"`, `capabilities = ["registries"]`
 - **Pinned SDK:** `horizon = 8f83e5c85ae3b9a117f742e8d91170c5c9080a06`, `mixins = e59da9094f0c2fdda6c627fe9eff22dec6a906f0`, plus `uses.json` compatibility table.
 
 ---
