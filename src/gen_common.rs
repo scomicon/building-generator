@@ -1,5 +1,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
+use mod_api::{BlockMetadata, HostBlockStates};
+
 use crate::model::{BuildStyle, CardinalFacing, MaterialPalette};
 
 /// Canonical block placement emitted by the generator (pure data, game-independent).
@@ -211,6 +213,315 @@ impl GeneratedBlueprint {
             .collect();
         list.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         (total_blocks, list)
+    }
+}
+
+/// Aggregated Survival item requirements for a blueprint (exact 1:1 craftable/held items).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SurvivalCostBreakdown {
+    pub items: Vec<(String, u32)>,
+    pub needs_water_bucket: bool,
+    pub total_items: u32,
+}
+
+#[inline]
+pub fn is_air_like_id(block_id: &str) -> bool {
+    matches!(
+        block_id,
+        "minecraft:air" | "minecraft:cave_air" | "minecraft:void_air" | "minecraft:structure_void"
+    )
+}
+
+#[inline]
+pub fn is_double_tall_plant_id(block_id: &str) -> bool {
+    matches!(
+        block_id,
+        "minecraft:tall_grass"
+            | "minecraft:large_fern"
+            | "minecraft:sunflower"
+            | "minecraft:lilac"
+            | "minecraft:rose_bush"
+            | "minecraft:peony"
+            | "minecraft:pitcher_plant"
+            | "minecraft:tall_seagrass"
+    )
+}
+
+/// Maps potted plant block IDs (`minecraft:potted_poppy`) to `("minecraft:flower_pot", plant_item)`.
+pub fn potted_block_items(block_id: &str) -> Option<(&'static str, String)> {
+    let suffix = block_id.strip_prefix("minecraft:potted_")?;
+    let plant = match suffix {
+        "azalea_bush" => "minecraft:azalea".to_owned(),
+        "flowering_azalea_bush" => "minecraft:flowering_azalea".to_owned(),
+        other => format!("minecraft:{other}"),
+    };
+    Some(("minecraft:flower_pot", plant))
+}
+
+/// Maps creative-only / exploit-prone blueprint blocks to Survival-safe equivalents (`None` if already fair).
+pub fn survival_banned_replacement(block_id: &str) -> Option<&'static str> {
+    if block_id.starts_with("minecraft:deepslate_") && block_id.ends_with("_ore") {
+        return Some("minecraft:deepslate");
+    }
+    if block_id.ends_with("_ore") || block_id == "minecraft:ancient_debris" {
+        return Some("minecraft:stone");
+    }
+    if let Some(rest) = block_id.strip_prefix("minecraft:infested_") {
+        return Some(match rest {
+            "deepslate" => "minecraft:deepslate",
+            "cobblestone" => "minecraft:cobblestone",
+            "stone_bricks" => "minecraft:stone_bricks",
+            "mossy_stone_bricks" => "minecraft:mossy_stone_bricks",
+            "cracked_stone_bricks" => "minecraft:cracked_stone_bricks",
+            "chiseled_stone_bricks" => "minecraft:chiseled_stone_bricks",
+            _ => "minecraft:stone",
+        });
+    }
+    match block_id {
+        "minecraft:budding_amethyst" => Some("minecraft:amethyst_block"),
+        "minecraft:reinforced_deepslate" => Some("minecraft:polished_deepslate"),
+        "minecraft:frosted_ice" => Some("minecraft:ice"),
+        "minecraft:petrified_oak_slab" => Some("minecraft:oak_slab"),
+        "minecraft:end_portal_frame" => Some("minecraft:end_stone_bricks"),
+        "minecraft:bedrock"
+        | "minecraft:barrier"
+        | "minecraft:light"
+        | "minecraft:spawner"
+        | "minecraft:trial_spawner"
+        | "minecraft:vault"
+        | "minecraft:end_portal"
+        | "minecraft:end_gateway"
+        | "minecraft:nether_portal"
+        | "minecraft:command_block"
+        | "minecraft:chain_command_block"
+        | "minecraft:repeating_command_block"
+        | "minecraft:structure_block"
+        | "minecraft:jigsaw"
+        | "minecraft:dragon_egg" => Some("minecraft:air"),
+        _ => None,
+    }
+}
+
+/// Resolves an engine `ItemKey` to its canonical item ID string using the host backend.
+pub fn host_item_id(host: &dyn mod_api::Host, key: mod_api::ItemKey) -> Option<String> {
+    if host.backend().is_none() {
+        return None;
+    }
+    let s = key.id(host);
+    (!s.is_empty()).then_some(s)
+}
+
+/// Resolves an engine `BlockKey` to its canonical block ID string using the host block metadata.
+pub fn host_block_id(host: &dyn mod_api::Host, key: mod_api::BlockKey) -> Option<String> {
+    host.block_states()
+        .name(key)
+        .ok()
+        .map(str::to_owned)
+        .or_else(|| {
+            if host.backend().is_none() {
+                return None;
+            }
+            let s = key.id(host);
+            (!s.is_empty()).then_some(s)
+        })
+}
+
+/// Maps a placed Minecraft block ID to the canonical held item ID required in Survival.
+pub fn resolve_block_to_item_id(host: &dyn mod_api::Host, block_id: &str) -> String {
+    match block_id {
+        "minecraft:dirt_path" | "minecraft:farmland" => return "minecraft:dirt".to_owned(),
+        "minecraft:water_cauldron"
+        | "minecraft:lava_cauldron"
+        | "minecraft:powder_snow_cauldron" => return "minecraft:cauldron".to_owned(),
+        "minecraft:wall_torch" => return "minecraft:torch".to_owned(),
+        "minecraft:soul_wall_torch" => return "minecraft:soul_torch".to_owned(),
+        "minecraft:redstone_wall_torch" => return "minecraft:redstone_torch".to_owned(),
+        "minecraft:copper_wall_torch" => return "minecraft:copper_torch".to_owned(),
+        "minecraft:bamboo_sapling" => return "minecraft:bamboo".to_owned(),
+        "minecraft:wheat" => return "minecraft:wheat_seeds".to_owned(),
+        "minecraft:carrots" => return "minecraft:carrot".to_owned(),
+        "minecraft:potatoes" => return "minecraft:potato".to_owned(),
+        "minecraft:beetroots" => return "minecraft:beetroot_seeds".to_owned(),
+        "minecraft:cocoa" => return "minecraft:cocoa_beans".to_owned(),
+        "minecraft:sweet_berry_bush" => return "minecraft:sweet_berries".to_owned(),
+        "minecraft:melon_stem" => return "minecraft:melon_seeds".to_owned(),
+        "minecraft:pumpkin_stem" => return "minecraft:pumpkin_seeds".to_owned(),
+        "minecraft:torchflower_crop" => return "minecraft:torchflower_seeds".to_owned(),
+        "minecraft:pitcher_crop" => return "minecraft:pitcher_pod".to_owned(),
+        "minecraft:kelp_plant" => return "minecraft:kelp".to_owned(),
+        "minecraft:big_dripleaf_stem" => return "minecraft:big_dripleaf".to_owned(),
+        "minecraft:cave_vines_plant" | "minecraft:cave_vines" => {
+            return "minecraft:glow_berries".to_owned();
+        }
+        "minecraft:twisting_vines_plant" => return "minecraft:twisting_vines".to_owned(),
+        "minecraft:weeping_vines_plant" => return "minecraft:weeping_vines".to_owned(),
+        _ => {}
+    }
+    if let Some(stem) = block_id.strip_suffix("_wall_hanging_sign") {
+        return format!("{stem}_hanging_sign");
+    }
+    if let Some(stem) = block_id.strip_suffix("_wall_sign") {
+        return format!("{stem}_sign");
+    }
+    if let Some(stem) = block_id.strip_suffix("_wall_banner") {
+        return format!("{stem}_banner");
+    }
+    if let Some(stem) = block_id.strip_suffix("_wall_head") {
+        return format!("{stem}_head");
+    }
+    if let Some(stem) = block_id.strip_suffix("_wall_skull") {
+        return format!("{stem}_skull");
+    }
+    if let Some(stem) = block_id.strip_suffix("_wall_fan") {
+        return format!("{stem}_fan");
+    }
+    if let Some(bk) = host.block_key(block_id)
+        && let Some(ik) = host.block_item(bk)
+        && let Some(id) = host_item_id(host, ik)
+        && id != "minecraft:air"
+    {
+        return id;
+    }
+    block_id.to_owned()
+}
+
+/// Computes exact per-position Survival item charges: `Vec<(item_id, count)>` + `needs_water_bucket`.
+pub fn resolve_planned_survival_items(
+    host: &dyn mod_api::Host,
+    block_id: &str,
+    props: &[(&str, &str)],
+    door_has_lower_partner: bool,
+    bed_has_foot_partner: bool,
+) -> (Vec<(String, u32)>, bool) {
+    if is_air_like_id(block_id)
+        || matches!(
+            block_id,
+            "minecraft:fire" | "minecraft:soul_fire" | "minecraft:bubble_column" | "minecraft:moving_piston"
+        )
+    {
+        return (Vec::new(), false);
+    }
+    if block_id == "minecraft:water" {
+        return (Vec::new(), true);
+    }
+    if block_id == "minecraft:lava" {
+        return (vec![("minecraft:lava_bucket".to_owned(), 1)], false);
+    }
+    if block_id.ends_with("_door") {
+        let is_upper = props.iter().any(|&(k, v)| k == "half" && v == "upper");
+        if is_upper || door_has_lower_partner {
+            return (Vec::new(), false);
+        }
+        return (vec![(resolve_block_to_item_id(host, block_id), 1)], false);
+    }
+    if block_id.ends_with("_bed") {
+        let is_head = props.iter().any(|&(k, v)| k == "part" && v == "head");
+        if is_head || bed_has_foot_partner {
+            return (Vec::new(), false);
+        }
+        return (vec![(resolve_block_to_item_id(host, block_id), 1)], false);
+    }
+    if is_double_tall_plant_id(block_id) && props.iter().any(|&(k, v)| k == "half" && v == "upper") {
+        return (Vec::new(), false);
+    }
+    let mult = if block_id.ends_with("_slab") && props.iter().any(|&(k, v)| k == "type" && v == "double") {
+        2
+    } else {
+        1
+    };
+    if let Some((pot, plant)) = potted_block_items(block_id) {
+        return (vec![(pot.to_owned(), mult), (plant, mult)], false);
+    }
+    match block_id {
+        "minecraft:water_cauldron" => (vec![("minecraft:cauldron".to_owned(), mult)], true),
+        "minecraft:lava_cauldron" => (
+            vec![
+                ("minecraft:cauldron".to_owned(), mult),
+                ("minecraft:lava_bucket".to_owned(), mult),
+            ],
+            false,
+        ),
+        "minecraft:powder_snow_cauldron" => (
+            vec![
+                ("minecraft:cauldron".to_owned(), mult),
+                ("minecraft:powder_snow_bucket".to_owned(), mult),
+            ],
+            false,
+        ),
+        _ => (vec![(resolve_block_to_item_id(host, block_id), mult)], false),
+    }
+}
+
+/// Computes exact Survival item breakdown for a generated blueprint (safe on both client and server hosts).
+pub fn compute_blueprint_survival_cost(
+    host: &dyn mod_api::Host,
+    bp: &GeneratedBlueprint,
+) -> SurvivalCostBreakdown {
+    compute_blueprint_survival_cost_filtered(host, bp, true)
+}
+
+pub fn compute_blueprint_survival_cost_filtered(
+    host: &dyn mod_api::Host,
+    bp: &GeneratedBlueprint,
+    strip_ores_and_banned: bool,
+) -> SurvivalCostBreakdown {
+    let mut map: BTreeMap<String, u32> = BTreeMap::new();
+    let mut needs_water_bucket = false;
+    let mut door_raw: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+    let mut bed_raw: BTreeMap<String, (u32, u32)> = BTreeMap::new();
+
+    for planned in bp.blocks.values() {
+        let mut bid = planned.block_id.as_str();
+        let mut props: &[(&str, &str)] = &planned.props;
+        if strip_ores_and_banned
+            && let Some(rep) = survival_banned_replacement(bid)
+        {
+            bid = rep;
+            props = &[];
+        }
+        if bid.ends_with("_door") {
+            let e = door_raw.entry(resolve_block_to_item_id(host, bid)).or_insert((0, 0));
+            e.1 += 1;
+            if props.iter().any(|&(k, v)| k == "half" && v == "lower") {
+                e.0 += 1;
+            }
+            continue;
+        }
+        if bid.ends_with("_bed") {
+            let e = bed_raw.entry(resolve_block_to_item_id(host, bid)).or_insert((0, 0));
+            e.1 += 1;
+            if props.iter().any(|&(k, v)| k == "part" && v == "foot") {
+                e.0 += 1;
+            }
+            continue;
+        }
+        let (items, water) = resolve_planned_survival_items(host, bid, props, false, false);
+        needs_water_bucket |= water;
+        for (item_id, cnt) in items {
+            *map.entry(item_id).or_insert(0) += cnt;
+        }
+    }
+
+    for (item_id, (lower_cnt, total_cnt)) in door_raw {
+        let cnt = if lower_cnt > 0 { lower_cnt } else { total_cnt.div_ceil(2) };
+        if cnt > 0 {
+            *map.entry(item_id).or_insert(0) += cnt;
+        }
+    }
+    for (item_id, (foot_cnt, total_cnt)) in bed_raw {
+        let cnt = if foot_cnt > 0 { foot_cnt } else { total_cnt.div_ceil(2) };
+        if cnt > 0 {
+            *map.entry(item_id).or_insert(0) += cnt;
+        }
+    }
+
+    let mut items: Vec<(String, u32)> = map.into_iter().collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let total_items = items.iter().map(|(_, c)| *c).sum();
+    SurvivalCostBreakdown {
+        items,
+        needs_water_bucket,
+        total_items,
     }
 }
 

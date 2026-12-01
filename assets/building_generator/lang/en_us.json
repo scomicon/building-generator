@@ -1,4 +1,4 @@
 {
   "mod.building_generator.name": "Building Generator",
-  "mod.building_generator.description": "Bilingual (EN/RU) procedural architecture mod with live 3D hologram preview, collision highlights, [H] frame toggle & Move 3D, multi-level Dungeons & Mineshafts, Estate Compounds, persistent disk Undo/Redo, curated container loot, Settlement 2.0, Biome Auto-Style, Wear/Moss sliders, BOM, air-only mode, and OP security"
+  "mod.building_generator.description": "Bilingual (EN/RU) procedural architecture mod for Creative & Survival Fair-Play servers: 4-tab F8 UI with 1s hover tooltips, live 3D hologram & readiness BOM, Living Interiors 2.0, walkable upper floors, anti-floating BFS, style-tied 2-point roads, 73 themes, 88 presets, 14 categories, anti-dupe BGH2 Undo/Redo, and building_generator.toml server config."
 }

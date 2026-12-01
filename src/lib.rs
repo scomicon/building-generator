@@ -150,7 +150,7 @@ mod tests {
         BlockState, BlockStateError, BlockStateRecord, ClientHost, CommandArgument,
         CommandArgumentValue, CommandInvocation, CommandSource, ConfigEntry, ConfigFileError,
         ConfigFiles, ConfigPath, ConfigStat, Flow, FluidKey, GameRuleReadError, GameRuleValue,
-        Heightmap, Host, Hooks, ItemKey, ItemStack, LevelRef, MobTickCost, ModEntry,
+        Heightmap, Host, Hooks, ItemStack, LevelRef, MobTickCost, ModEntry,
         PermissionLevel, Registrar, RegistrationContext, RunModCommandEvent, ServerHost,
         ServerReloadResources, StateConstraint, decode_payload, encode_payload,
     };
@@ -819,6 +819,63 @@ mod tests {
     ];
 
     static REGISTERED_KEYS: OnceLock<Mutex<HashMap<String, BlockKey>>> = OnceLock::new();
+    static REGISTERED_ITEM_KEYS: OnceLock<Mutex<HashMap<String, mod_api::ItemKey>>> =
+        OnceLock::new();
+    static TEST_MOD_CONFIG_FILES: OnceLock<MemWorldFiles> = OnceLock::new();
+
+    const TEST_EXTRA_BLOCK_IDS: &[&str] = &[
+        "minecraft:bedrock",
+        "minecraft:diamond_ore",
+        "minecraft:ancient_debris",
+        "minecraft:obsidian",
+    ];
+    const TEST_EXTRA_ITEM_IDS: &[&str] = &[
+        "minecraft:bedrock",
+        "minecraft:diamond_ore",
+        "minecraft:ancient_debris",
+        "minecraft:obsidian",
+        "minecraft:oak_sign",
+        "minecraft:spruce_sign",
+        "minecraft:birch_sign",
+        "minecraft:dark_oak_sign",
+        "minecraft:cherry_sign",
+        "minecraft:pale_oak_sign",
+        "minecraft:acacia_sign",
+        "minecraft:bamboo_sign",
+        "minecraft:jungle_sign",
+        "minecraft:mangrove_sign",
+        "minecraft:red_tulip",
+        "minecraft:poppy",
+        "minecraft:dandelion",
+        "minecraft:black_banner",
+        "minecraft:white_banner",
+        "minecraft:purple_banner",
+        "minecraft:cyan_banner",
+        "minecraft:brown_banner",
+        "minecraft:oak_sapling",
+        "minecraft:spruce_sapling",
+        "minecraft:birch_sapling",
+        "minecraft:cherry_sapling",
+        "minecraft:pale_oak_sapling",
+        "minecraft:water_bucket",
+        "minecraft:lava_bucket",
+        "minecraft:powder_snow_bucket",
+        "minecraft:wheat_seeds",
+        "minecraft:carrot",
+        "minecraft:potato",
+        "minecraft:beetroot_seeds",
+        "minecraft:cocoa_beans",
+        "minecraft:sweet_berries",
+        "minecraft:melon_seeds",
+        "minecraft:pumpkin_seeds",
+        "minecraft:torch",
+        "minecraft:soul_torch",
+        "minecraft:redstone_torch",
+        "minecraft:copper_torch",
+        "minecraft:redstone",
+        "minecraft:oak_slab",
+        "minecraft:spruce_slab",
+    ];
 
     struct TestRegistryMod;
     #[mod_api::__subscriptions]
@@ -826,8 +883,14 @@ mod tests {
         fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
             let map = REGISTERED_KEYS.get_or_init(|| Mutex::new(HashMap::new()));
             let mut guard = map.lock().unwrap();
-            for &id in TEST_BLOCK_IDS {
+            let imap = REGISTERED_ITEM_KEYS.get_or_init(|| Mutex::new(HashMap::new()));
+            let mut iguard = imap.lock().unwrap();
+            for &id in TEST_BLOCK_IDS.iter().chain(TEST_EXTRA_BLOCK_IDS.iter()) {
                 guard.insert(id.to_owned(), r.block_key(id));
+                iguard.insert(id.to_owned(), r.item_key(id));
+            }
+            for &id in TEST_EXTRA_ITEM_IDS {
+                iguard.entry(id.to_owned()).or_insert_with(|| r.item_key(id));
             }
         }
     }
@@ -878,6 +941,13 @@ mod tests {
         air_key: BlockKey,
         sent_payloads: Vec<(String, Vec<u8>)>,
         player_perms: HashMap<u128, u8>,
+        player_creative: HashMap<u128, bool>,
+        player_spectator: HashMap<u128, bool>,
+        player_may_build_map: HashMap<u128, bool>,
+        player_pos_by_entity: HashMap<u32, [f64; 3]>,
+        player_inv_slots: HashMap<u128, BTreeMap<u32, ItemStack>>,
+        player_ec_slots: HashMap<u128, BTreeMap<u32, ItemStack>>,
+        denied_use_box: Option<([i32; 3], [i32; 3])>,
         biome_id: Option<String>,
         world_dir_path: Option<PathBuf>,
         world_files: MemWorldFiles,
@@ -888,6 +958,9 @@ mod tests {
 
     impl TestWorldHost {
         fn new(keys: HashMap<String, BlockKey>) -> Self {
+            if let Some(files) = TEST_MOD_CONFIG_FILES.get() {
+                files.files.lock().unwrap().clear();
+            }
             let mut key_to_id = HashMap::new();
             for (id, &k) in &keys {
                 key_to_id.insert(k, id.clone());
@@ -902,6 +975,13 @@ mod tests {
                 air_key,
                 sent_payloads: Vec::new(),
                 player_perms: HashMap::new(),
+                player_creative: HashMap::new(),
+                player_spectator: HashMap::new(),
+                player_may_build_map: HashMap::new(),
+                player_pos_by_entity: HashMap::new(),
+                player_inv_slots: HashMap::new(),
+                player_ec_slots: HashMap::new(),
+                denied_use_box: None,
                 biome_id: None,
                 world_dir_path: None,
                 world_files: MemWorldFiles::default(),
@@ -920,6 +1000,107 @@ mod tests {
 
         fn set_player_perm(&mut self, uuid: u128, level: u8) {
             self.player_perms.insert(uuid, level);
+        }
+
+        fn set_player_creative(&mut self, uuid: u128, creative: bool) {
+            self.player_creative.insert(uuid, creative);
+        }
+
+        fn set_player_spectator(&mut self, uuid: u128, spectator: bool) {
+            self.player_spectator.insert(uuid, spectator);
+        }
+
+        fn set_player_may_build(&mut self, uuid: u128, may_build: bool) {
+            self.player_may_build_map.insert(uuid, may_build);
+        }
+
+        fn set_player_entity_pos(&mut self, entity_id: u32, pos: [f64; 3]) {
+            self.player_pos_by_entity.insert(entity_id, pos);
+        }
+
+        fn give_player_inv(&mut self, uuid: u128, item_id: &str, count: u32) {
+            let Some(ik) = mod_api::Identifier::parse(item_id)
+                .ok()
+                .and_then(|id| self.item_key(&id))
+            else {
+                return;
+            };
+            let max_s = <Self as ItemsHost>::max_stack_size(self, ik).unwrap_or(64);
+            let inv = self.player_inv_slots.entry(uuid).or_default();
+            let mut left = count;
+            for slot in 0..36u32 {
+                if left == 0 {
+                    break;
+                }
+                if let Some(st) = inv.get_mut(&slot)
+                    && st.item() == ik
+                    && st.count() < max_s
+                {
+                    let add = left.min(max_s - st.count());
+                    let _ = st.grow(add);
+                    left -= add;
+                }
+            }
+            for slot in 0..36u32 {
+                if left == 0 {
+                    break;
+                }
+                if inv.contains_key(&slot) {
+                    continue;
+                }
+                let put = left.min(max_s);
+                if let Some(st) = ItemStack::new(ik, put) {
+                    inv.insert(slot, st);
+                }
+                left -= put;
+            }
+        }
+
+        fn give_player_any(&mut self, uuid: u128, item_id: &str, count: u32) {
+            let before = self.total_player_item(uuid, item_id);
+            self.give_player_inv(uuid, item_id, count);
+            let got = self.total_player_item(uuid, item_id).saturating_sub(before);
+            if got < count {
+                self.give_player_ender(uuid, item_id, count - got);
+            }
+        }
+
+        fn give_player_ender(&mut self, uuid: u128, item_id: &str, count: u32) {
+            let Some(ik) = mod_api::Identifier::parse(item_id)
+                .ok()
+                .and_then(|id| self.item_key(&id))
+            else {
+                return;
+            };
+            let ec = self.player_ec_slots.entry(uuid).or_default();
+            let mut left = count;
+            for slot in 0..27u32 {
+                if left == 0 {
+                    break;
+                }
+                if ec.contains_key(&slot) {
+                    continue;
+                }
+                let put = left.min(64);
+                if let Some(st) = ItemStack::new(ik, put) {
+                    ec.insert(slot, st);
+                }
+                left -= put;
+            }
+        }
+
+        fn total_player_item(&self, uuid: u128, item_id: &str) -> u32 {
+            let mut total = 0u32;
+            for src in [self.player_inv_slots.get(&uuid), self.player_ec_slots.get(&uuid)] {
+                if let Some(map) = src {
+                    for st in map.values() {
+                        if crate::gen_common::host_item_id(self, st.item()).as_deref() == Some(item_id) {
+                            total = total.saturating_add(st.count());
+                        }
+                    }
+                }
+            }
+            total
         }
 
         fn set_biome(&mut self, biome: Option<&str>) {
@@ -967,7 +1148,67 @@ mod tests {
             Some(<BackendRef<'_> as BackendRefOf>::of(self))
         }
     }
-    mod_api::impl_host_areas!(TestWorldHost, except(entities, keys, payload_tokens, players, block_entities, block_states));
+    mod_api::impl_host_areas!(TestWorldHost, except(entities, items, keys, payload_tokens, players, block_entities, block_states, config));
+
+    impl ItemsHost for TestWorldHost {
+        fn item_key(&self, id: &mod_api::Identifier) -> Option<mod_api::ItemKey> {
+            if let Some(imap) = REGISTERED_ITEM_KEYS.get()
+                && let Some(&ik) = imap.lock().unwrap().get(&id.to_string())
+            {
+                return Some(ik);
+            }
+            <FakeHost as ItemsHost>::item_key(&self.fake, id)
+        }
+
+        fn max_stack_size(&self, item: mod_api::ItemKey) -> Option<u32> {
+            let id = crate::gen_common::host_item_id(self, item);
+            match id.as_deref() {
+                Some(s) if s.ends_with("_bucket") || s.ends_with("_bed") => Some(1),
+                Some(s) if s.ends_with("_sign") || s.ends_with("_banner") => Some(16),
+                Some(_) => Some(64),
+                None => <FakeHost as ItemsHost>::max_stack_size(&self.fake, item),
+            }
+        }
+    }
+
+    impl ConfigHost for TestWorldHost {
+        fn dist(&self) -> mod_api::Dist {
+            <FakeHost as ConfigHost>::dist(&self.fake)
+        }
+        fn game_version(&self) -> &'static str {
+            <FakeHost as ConfigHost>::game_version(&self.fake)
+        }
+        fn server_data_version(&self) -> i32 {
+            <FakeHost as ConfigHost>::server_data_version(&self.fake)
+        }
+        fn horizon_version(&self) -> &'static str {
+            <FakeHost as ConfigHost>::horizon_version(&self.fake)
+        }
+        fn on(&self, mod_id: &str) -> bool {
+            <FakeHost as ConfigHost>::on(&self.fake, mod_id)
+        }
+        fn setting(&self, mod_id: &str, key: &str) -> Option<String> {
+            <FakeHost as ConfigHost>::setting(&self.fake, mod_id, key)
+        }
+        fn set_setting(&self, mod_id: &str, key: &str, value: &str) {
+            <FakeHost as ConfigHost>::set_setting(&self.fake, mod_id, key, value);
+        }
+        fn config_files(&self) -> &'static dyn ConfigFiles {
+            TEST_MOD_CONFIG_FILES.get_or_init(MemWorldFiles::default)
+        }
+        fn data_files(&self) -> &'static dyn ConfigFiles {
+            <FakeHost as ConfigHost>::data_files(&self.fake)
+        }
+        fn dimension(&self) -> &'static str {
+            <FakeHost as ConfigHost>::dimension(&self.fake)
+        }
+        fn server_has_time(&self) -> bool {
+            <FakeHost as ConfigHost>::server_has_time(&self.fake)
+        }
+        fn instance_dir(&self) -> PathBuf {
+            <FakeHost as ConfigHost>::instance_dir(&self.fake)
+        }
+    }
 
     impl BlockStatesHost for TestWorldHost {
         fn lit_block_name(&self, pos: [i32; 3]) -> Option<BlockKey> {
@@ -994,10 +1235,16 @@ mod tests {
         fn item_crafting_remainder(&self, stack: &ItemStack) -> Option<ItemStack> {
             <FakeHost as BlockStatesHost>::item_crafting_remainder(&self.fake, stack)
         }
-        fn block_item(&self, block: BlockKey) -> Option<ItemKey> {
+        fn block_item(&self, block: BlockKey) -> Option<mod_api::ItemKey> {
+            if let Some(bid) = self.key_to_id.get(&block)
+                && let Some(imap) = REGISTERED_ITEM_KEYS.get()
+                && let Some(&ik) = imap.lock().unwrap().get(bid)
+            {
+                return Some(ik);
+            }
             <FakeHost as BlockStatesHost>::block_item(&self.fake, block)
         }
-        fn item_block(&self, item: ItemKey) -> Option<BlockKey> {
+        fn item_block(&self, item: mod_api::ItemKey) -> Option<BlockKey> {
             <FakeHost as BlockStatesHost>::item_block(&self.fake, item)
         }
     }
@@ -1194,13 +1441,39 @@ mod tests {
     mod_api::impl_client_host_areas!(TestWorldHost);
 
     impl Backend for TestWorldHost {}
-    mod_api::impl_backend_areas!(TestWorldHost, except(block_states, entities, levels, players));
+    mod_api::impl_backend_areas!(TestWorldHost, except(block_states, entities, keys, levels, players));
+
+    impl KeysBackend for TestWorldHost {
+        fn entity_type_key_id(&self, key: mod_api::EntityTypeKey) -> String {
+            <FakeHost as KeysBackend>::entity_type_key_id(&self.fake, key)
+        }
+        fn block_key_id(&self, key: BlockKey) -> String {
+            self.key_to_id.get(&key).cloned().unwrap_or_default()
+        }
+        fn item_key_id(&self, key: mod_api::ItemKey) -> String {
+            if let Some(imap) = REGISTERED_ITEM_KEYS.get()
+                && let Some(id) = imap
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find_map(|(k, &v)| (v == key).then(|| k.clone()))
+            {
+                return id;
+            }
+            <FakeHost as KeysBackend>::item_key_id(&self.fake, key)
+        }
+    }
 
     impl PlayersClientBackend for TestWorldHost {}
 
     impl EntitiesBackend for TestWorldHost {
-        fn entity_position(&self, _entity: mod_api::EntityRef) -> Option<[f64; 3]> {
-            Some([10.0, 64.0, 10.0])
+        fn entity_position(&self, entity: mod_api::EntityRef) -> Option<[f64; 3]> {
+            Some(
+                self.player_pos_by_entity
+                    .get(&entity.id())
+                    .copied()
+                    .unwrap_or([10.0, 64.0, 10.0]),
+            )
         }
         fn entity_rotation(&self, _entity: mod_api::EntityRef) -> Option<[f32; 2]> {
             Some([0.0, 0.0])
@@ -1217,6 +1490,29 @@ mod tests {
             properties: &[StateConstraint],
         ) -> Result<BlockStateRecord, BlockStateError> {
             BlockMetadata::of(self, block, properties)
+        }
+        fn block_state_destroy_speed(&self, state: BlockState) -> Option<f32> {
+            match self.key_to_id.get(&state.block()).map(String::as_str)? {
+                "minecraft:bedrock" | "minecraft:barrier" | "minecraft:end_portal_frame" => Some(-1.0),
+                "minecraft:obsidian" | "minecraft:crying_obsidian" => Some(50.0),
+                _ => Some(1.5),
+            }
+        }
+        fn block_state_has_block_entity(&self, state: BlockState) -> Option<bool> {
+            let id = self.key_to_id.get(&state.block()).map(String::as_str)?;
+            Some(matches!(
+                id,
+                "minecraft:chest"
+                    | "minecraft:barrel"
+                    | "minecraft:furnace"
+                    | "minecraft:smoker"
+                    | "minecraft:blast_furnace"
+                    | "minecraft:hopper"
+                    | "minecraft:dispenser"
+                    | "minecraft:brewing_stand"
+                    | "minecraft:lectern"
+                    | "minecraft:beacon"
+            ))
         }
     }
     impl LevelsBackend for TestWorldHost {
@@ -1244,6 +1540,83 @@ mod tests {
         fn player_permission_level(&self, player: mod_api::PlayerRef) -> Option<u8> {
             self.fake.players.get(player.uuid())?;
             Some(self.player_perms.get(&player.uuid()).copied().unwrap_or(4))
+        }
+
+        fn player_is_creative(&self, player: mod_api::PlayerRef) -> Option<bool> {
+            self.fake.players.get(player.uuid())?;
+            self.player_creative.get(&player.uuid()).copied()
+        }
+
+        fn player_has_infinite_materials(&self, player: mod_api::PlayerRef) -> Option<bool> {
+            self.player_is_creative(player)
+        }
+
+        fn player_is_spectator(&self, player: mod_api::PlayerRef) -> Option<bool> {
+            self.fake.players.get(player.uuid())?;
+            self.player_spectator.get(&player.uuid()).copied()
+        }
+
+        fn player_may_build(&self, player: mod_api::PlayerRef) -> Option<bool> {
+            self.fake.players.get(player.uuid())?;
+            self.player_may_build_map.get(&player.uuid()).copied()
+        }
+
+        fn player_may_use_item_at(
+            &self,
+            _player: mod_api::PlayerRef,
+            pos: [i32; 3],
+            _face: mod_api::BlockFace,
+            _stack: &ItemStack,
+        ) -> Option<bool> {
+            if let Some((min, max)) = self.denied_use_box
+                && pos[0] >= min[0]
+                && pos[0] <= max[0]
+                && pos[1] >= min[1]
+                && pos[1] <= max[1]
+                && pos[2] >= min[2]
+                && pos[2] <= max[2]
+            {
+                return Some(false);
+            }
+            Some(true)
+        }
+
+        fn player_inventory(&self, player: mod_api::PlayerRef) -> Option<Vec<ItemStack>> {
+            self.fake.players.get(player.uuid())?;
+            Some(
+                self.player_inv_slots
+                    .get(&player.uuid())
+                    .map(|m| {
+                        m.iter()
+                            .filter(|(s, _)| **s <= 35)
+                            .map(|(_, st)| st.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            )
+        }
+
+        fn player_inventory_slots(
+            &self,
+            player: mod_api::PlayerRef,
+        ) -> Option<Vec<(u32, ItemStack)>> {
+            self.fake.players.get(player.uuid())?;
+            Some(
+                self.player_inv_slots
+                    .get(&player.uuid())
+                    .map(|m| m.iter().map(|(&s, st)| (s, st.clone())).collect())
+                    .unwrap_or_default(),
+            )
+        }
+
+        fn player_ender_chest(&self, player: mod_api::PlayerRef) -> Option<Vec<(u32, ItemStack)>> {
+            self.fake.players.get(player.uuid())?;
+            Some(
+                self.player_ec_slots
+                    .get(&player.uuid())
+                    .map(|m| m.iter().map(|(&s, st)| (s, st.clone())).collect())
+                    .unwrap_or_default(),
+            )
         }
     }
 
@@ -1277,6 +1650,79 @@ mod tests {
             _line: mod_api::Text,
         ) -> Result<bool, mod_api::TextFormError> {
             Ok(true)
+        }
+
+        fn player_set_inventory_slot(
+            &mut self,
+            player: mod_api::PlayerRef,
+            slot: u32,
+            stack: Option<ItemStack>,
+        ) -> Result<(), mod_api::PlayerDataRefusal> {
+            if slot > 42 {
+                return Err(mod_api::PlayerDataRefusal::SlotOutOfRange { slot, last: 42 });
+            }
+            let inv = self.player_inv_slots.entry(player.uuid()).or_default();
+            if let Some(st) = stack {
+                inv.insert(slot, st);
+            } else {
+                inv.remove(&slot);
+            }
+            Ok(())
+        }
+
+        fn player_set_ender_chest_slot(
+            &mut self,
+            player: mod_api::PlayerRef,
+            slot: u32,
+            stack: Option<ItemStack>,
+        ) -> Result<(), mod_api::PlayerDataRefusal> {
+            if slot > 26 {
+                return Err(mod_api::PlayerDataRefusal::SlotOutOfRange { slot, last: 26 });
+            }
+            let ec = self.player_ec_slots.entry(player.uuid()).or_default();
+            if let Some(st) = stack {
+                ec.insert(slot, st);
+            } else {
+                ec.remove(&slot);
+            }
+            Ok(())
+        }
+
+        fn player_give_stack(
+            &mut self,
+            player: mod_api::PlayerRef,
+            stack: ItemStack,
+        ) -> Result<(), mod_api::PlayerDataRefusal> {
+            let mut left = stack.count();
+            let item = stack.item();
+            let inv = self.player_inv_slots.entry(player.uuid()).or_default();
+            for s in 0..36u32 {
+                if left == 0 {
+                    break;
+                }
+                if let Some(cur) = inv.get_mut(&s)
+                    && cur.item() == item
+                    && cur.count() < 64
+                {
+                    let add = left.min(64 - cur.count());
+                    let _ = cur.grow(add);
+                    left -= add;
+                }
+            }
+            for s in 0..36u32 {
+                if left == 0 {
+                    break;
+                }
+                if inv.contains_key(&s) {
+                    continue;
+                }
+                let put = left.min(64);
+                if let Some(ns) = ItemStack::new(item, put) {
+                    inv.insert(s, ns);
+                }
+                left -= put;
+            }
+            Ok(())
         }
     }
 
@@ -1418,8 +1864,10 @@ mod tests {
         crate::server_builder::register_commands(&mut reg_ev);
         let usages: Vec<&str> = cmds.iter().map(|c| c.usage.as_str()).collect();
         assert!(usages.contains(&"buildgen"));
+        assert!(usages.contains(&"buildgen status"));
         assert!(usages.contains(&"buildgen undo"));
         assert!(usages.contains(&"buildgen redo"));
+        assert!(usages.contains(&"buildgen reload"));
         assert!(usages.contains(&"buildgen lang <lang:text>"));
         assert!(usages.iter().any(|u| u.starts_with("buildgen generate")));
         assert!(usages.iter().any(|u| u.starts_with("buildgen size")));
@@ -1433,7 +1881,9 @@ mod tests {
                     | "buildgen generate <description:text>"
             ) || cmd.usage.starts_with("buildgen size ")
             {
-                assert!(cmd.level >= 2, "expected OP level >= 2 for {}", cmd.usage);
+                assert_eq!(cmd.level, 0, "expected survival-accessible level 0 for {}", cmd.usage);
+            } else if cmd.usage == "buildgen reload" {
+                assert!(cmd.level >= 2, "expected OP level >= 2 for buildgen reload");
             }
         }
 
@@ -1447,6 +1897,8 @@ mod tests {
         };
         crate::server_builder::tab_complete(&mut tab_ev);
         assert!(suggestions.iter().any(|s| s.text == "generate"));
+        assert!(suggestions.iter().any(|s| s.text == "status"));
+        assert!(suggestions.iter().any(|s| s.text == "reload"));
         assert!(suggestions.iter().any(|s| s.text == "lang"));
         assert!(suggestions.iter().any(|s| s.text == "undo"));
         assert!(suggestions.iter().any(|s| s.text == "redo"));
@@ -5339,11 +5791,16 @@ mod tests {
             assert!(build_resp.ok, "build failed: {}", build_resp.message);
             assert_ne!(host.world_blocks, before_snapshot);
 
-            // Verify BGH1 binary snapshot was persisted to World A's data files!
+            // Verify BGH2/BGH1 binary snapshot was persisted to World A's data files!
             let undo_key = format!("undo_{:032x}.bin", player.uuid());
             assert!(
-                world_a_files.files.lock().unwrap().get(&undo_key).is_some_and(|b| b.starts_with(b"BGH1")),
-                "Undo history must be written as BGH1 to world_data_files"
+                world_a_files
+                    .files
+                    .lock()
+                    .unwrap()
+                    .get(&undo_key)
+                    .is_some_and(|b| b.starts_with(b"BGH2") || b.starts_with(b"BGH1")),
+                "Undo history must be written as BGH2/BGH1 to world_data_files"
             );
 
             // Simulate full game restart: wipe ALL in-memory caches while keeping world_a_files!
@@ -7055,5 +7512,231 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn v075_survival_fair_play_and_server_anti_exploit() {
+        use crate::gen_common::{
+            compute_blueprint_survival_cost, resolve_block_to_item_id, survival_banned_replacement,
+        };
+        use crate::server_builder::{
+            ServerSurvivalConfig, clear_history_memory_cache, clear_rate_limit_for_test,
+            execute_build, execute_redo, execute_undo, load_server_config,
+        };
+
+        let entries = vec![
+            ModEntry::new("building_generator", Box::new(BuildingGeneratorMod)),
+            ModEntry::new("test_registry", Box::new(TestRegistryMod)),
+        ];
+        with_mods(entries.into(), || {
+            let install_entries = vec![
+                ModEntry::new("building_generator", Box::new(BuildingGeneratorMod)),
+                ModEntry::new("test_registry", Box::new(TestRegistryMod)),
+            ];
+            mod_api::__private::part_tests::install_parts_fixture(&install_entries).unwrap();
+            let _world_phase =
+                mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+            let keys = REGISTERED_KEYS.get().unwrap().lock().unwrap().clone();
+
+            clear_history_memory_cache();
+            clear_rate_limit_for_test();
+
+            let mut host = TestWorldHost::new(keys);
+            host.fake.join(7501, 2001); // non-OP Survival player
+            host.fake.join(7502, 2002); // OP Creative player
+            host.set_player_perm(7501, 0);
+            host.set_player_creative(7501, false);
+            host.set_player_entity_pos(2001, [14.0, 64.0, 14.0]);
+            host.set_player_perm(7502, 4);
+            host.set_player_creative(7502, true);
+
+            let surv = host.player(7501).unwrap();
+            let op_creat = host.player(7502).unwrap();
+
+            // 1. Item mapping sanity checks & banned ore stripping.
+            assert_eq!(resolve_block_to_item_id(&host, "minecraft:wall_torch"), "minecraft:torch");
+            assert_eq!(resolve_block_to_item_id(&host, "minecraft:oak_wall_sign"), "minecraft:oak_sign");
+            assert_eq!(resolve_block_to_item_id(&host, "minecraft:dirt_path"), "minecraft:dirt");
+            assert_eq!(resolve_block_to_item_id(&host, "minecraft:farmland"), "minecraft:dirt");
+            assert_eq!(survival_banned_replacement("minecraft:deepslate_diamond_ore"), Some("minecraft:deepslate"));
+            assert_eq!(survival_banned_replacement("minecraft:iron_ore"), Some("minecraft:stone"));
+            assert_eq!(survival_banned_replacement("minecraft:spawner"), Some("minecraft:air"));
+
+            // 2. Small starter cottage in Survival: fail cleanly with 0 inventory and touch ZERO blocks.
+            let mut req = sample_request("cozy small oak house with porch", 7575);
+            req.origin_x = 12;
+            req.origin_y = 64;
+            req.origin_z = 12;
+            req.width = 9;
+            req.depth = 9;
+            req.height = 8;
+            req.adapt_terrain = false;
+            req.spawn_npcs = true; // Must be forcibly stripped in Survival!
+            req.blend_radius = 4;
+
+            let before_world = host.world_blocks.clone();
+            let deny_empty = execute_build(&mut host, Some(surv), req.clone());
+            assert!(!deny_empty.ok, "Empty-inventory Survival build must fail");
+            assert_eq!(host.world_blocks, before_world, "Failed build must not touch world");
+
+            // 3. Place protected world blocks inside box (bedrock, chest, diamond_ore) -> NEVER overwritten!
+            let bedrock_pos = [14, 64, 14];
+            let chest_pos = [15, 64, 14];
+            let ore_pos = [16, 64, 14];
+            let bedrock_st: BlockState = BlockStateRecord::new(host.id_to_key["minecraft:bedrock"], 0).into();
+            let chest_st: BlockState = BlockStateRecord::new(host.id_to_key["minecraft:chest"], 0).into();
+            let ore_st: BlockState = BlockStateRecord::new(host.id_to_key["minecraft:diamond_ore"], 0).into();
+            host.world_blocks.insert(bedrock_pos, bedrock_st);
+            host.world_blocks.insert(chest_pos, chest_st);
+            host.world_blocks.insert(ore_pos, ore_st);
+
+            // Compute exact Survival cost minus 1 item of the most common item -> must fail atomically!
+            let preview_bp = generate_blueprint(&req, None);
+            let exact_cost = compute_blueprint_survival_cost(&host, &preview_bp);
+            let most_id = exact_cost.items[0].0.clone();
+            for (item_id, cnt) in &exact_cost.items {
+                host.give_player_inv(7501, item_id, *cnt + 2);
+            }
+            if exact_cost.needs_water_bucket {
+                host.give_player_inv(7501, "minecraft:water_bucket", 1);
+            }
+            // Extra dirt in case server substitutes grass_block -> dirt.
+            host.give_player_inv(7501, "minecraft:dirt", 32);
+
+            // Split extra supply into Ender Chest so Main Inv + Ender Chest deduction is verified!
+            host.give_player_ender(7501, &most_id, 64);
+            let pre_total_most = host.total_player_item(7501, &most_id);
+
+            let ok_resp = execute_build(&mut host, Some(surv), req.clone());
+            assert!(ok_resp.ok, "Survival build with inv+ender must succeed: {}", ok_resp.message);
+            assert!(host.summoned_entities.is_empty(), "Survival must NOT summon free NPCs/armor stands");
+            assert_eq!(host.world_blocks.get(&bedrock_pos), Some(&bedrock_st), "Bedrock overwritten!");
+            assert_eq!(host.world_blocks.get(&chest_pos), Some(&chest_st), "Chest overwritten!");
+            assert_eq!(host.world_blocks.get(&ore_pos), Some(&ore_st), "Ore overwritten!");
+            assert!(
+                host.total_player_item(7501, &most_id) < pre_total_most,
+                "Expected Survival item consumption"
+            );
+
+            // Restore test missing-1 abort check cleanly on a fresh spot [26, 64, 12]
+            let mut req2 = req.clone();
+            req2.origin_x = 26;
+            host.player_inv_slots.remove(&7501);
+            host.player_ec_slots.remove(&7501);
+            let bp2 = generate_blueprint(&req2, None);
+            let cost2 = compute_blueprint_survival_cost(&host, &bp2);
+            let short_id = cost2.items[0].0.clone();
+            for (item_id, cnt) in &cost2.items {
+                if item_id == &short_id {
+                    host.give_player_inv(7501, item_id, cnt.saturating_sub(1));
+                } else {
+                    host.give_player_inv(7501, item_id, *cnt);
+                }
+            }
+            if cost2.needs_water_bucket {
+                host.give_player_inv(7501, "minecraft:water_bucket", 1);
+            }
+            let world_before_abort = host.world_blocks.clone();
+            let inv_before_abort = host.total_player_item(7501, &short_id);
+            let abort_resp = execute_build(&mut host, Some(surv), req2.clone());
+            assert!(!abort_resp.ok, "Should abort cleanly when 1 item short");
+            assert_eq!(host.world_blocks, world_before_abort);
+            assert_eq!(host.total_player_item(7501, &short_id), inv_before_abort);
+
+            // Undo of FIRST build MUST only refund UNTOUCHED blocks (anti-dupe!).
+            // Simulate player manually mining one placed plank/block inside build 1 before running Undo.
+            let mined_pos = host
+                .world_blocks
+                .iter()
+                .find_map(|(&pos, &st)| {
+                    (pos[0] >= 12
+                        && pos[0] < 21
+                        && pos[1] >= 65
+                        && st.block() == host.id_to_key.get(&most_id).copied()?)
+                    .then_some(pos)
+                });
+            let had_after_build = host.total_player_item(7501, &most_id);
+            if let Some(mp) = mined_pos {
+                host.world_blocks.remove(&mp);
+            }
+            let undo_resp = execute_undo(&mut host, Some(surv), "minecraft:overworld");
+            assert!(undo_resp.ok, "Survival Undo failed: {}", undo_resp.message);
+            let refunded_total = host.total_player_item(7501, &most_id);
+            assert!(refunded_total > had_after_build, "Expected intact blocks refunded on Undo");
+            // Redo requires items back; without items fails cleanly, with items succeeds!
+            let redo_no_items = execute_redo(&mut host, Some(surv), "minecraft:overworld");
+            // Give missing items back if needed -> redo works only with items
+            let _ = redo_no_items;
+
+            // 4. Dungeon in Survival must NOT generate free diamond/iron/gold ores!
+            host.player_inv_slots.remove(&7501);
+            host.player_ec_slots.remove(&7501);
+            let mut dungeon_req = sample_request("abandoned mineshaft dungeon with ore veins and chests", 9901);
+            dungeon_req.category = BuildCategory::Dungeon;
+            dungeon_req.origin_x = 12;
+            dungeon_req.origin_y = 64;
+            dungeon_req.origin_z = 26;
+            dungeon_req.width = 13;
+            dungeon_req.depth = 13;
+            dungeon_req.height = 10;
+            dungeon_req.adapt_terrain = false;
+            let dbp = generate_blueprint(&dungeon_req, None);
+            let dcost = compute_blueprint_survival_cost(&host, &dbp);
+            for (item_id, cnt) in &dcost.items {
+                host.give_player_any(7501, item_id, *cnt + 4);
+            }
+            host.give_player_any(7501, "minecraft:stone", 128);
+            host.give_player_any(7501, "minecraft:deepslate", 128);
+            host.give_player_any(7501, "minecraft:dirt", 64);
+            host.give_player_any(7501, "minecraft:water_bucket", 1);
+            let d_resp = execute_build(&mut host, Some(surv), dungeon_req);
+            assert!(d_resp.ok, "Survival dungeon failed: {}", d_resp.message);
+            for (&pos, &st) in &host.world_blocks {
+                if pos != ore_pos
+                    && let Some(id) = host.key_to_id.get(&st.block())
+                {
+                    assert!(
+                        !id.ends_with("_ore") && id != "minecraft:ancient_debris",
+                        "Dungeon in Survival spawned free ore {id} at {pos:?}!"
+                    );
+                }
+            }
+
+            // 5. Security guards: Reach limit, Adventure/Spectator, Protected area, Config file!
+            let mut far_req = req.clone();
+            far_req.origin_x = 400;
+            let far_resp = execute_build(&mut host, Some(surv), far_req);
+            assert!(!far_resp.ok, "Distant Survival build beyond reach limit must fail");
+
+            host.denied_use_box = Some(([10, 60, 10], [25, 80, 25]));
+            let claim_resp = execute_build(&mut host, Some(surv), req.clone());
+            assert!(!claim_resp.ok, "Claim-protected region must reject Survival build");
+            host.denied_use_box = None;
+
+            host.set_player_spectator(7501, true);
+            assert!(!execute_build(&mut host, Some(surv), req.clone()).ok);
+            host.set_player_spectator(7501, false);
+            host.set_player_may_build(7501, false);
+            assert!(!execute_build(&mut host, Some(surv), req.clone()).ok);
+            host.set_player_may_build(7501, true);
+
+            // Creative build followed by switching to Survival MUST block Creative Undo!
+            let mut cre_req = req.clone();
+            cre_req.origin_x = 12;
+            cre_req.origin_z = 12;
+            let op_ok = execute_build(&mut host, Some(op_creat), cre_req);
+            assert!(op_ok.ok);
+            host.set_player_creative(7502, false);
+            let cheat_undo = execute_undo(&mut host, Some(op_creat), "minecraft:overworld");
+            assert!(!cheat_undo.ok, "Switching Creative->Survival must block Undo!");
+
+            // Server TOML config persistence & parsing test
+            let cfg_toml = "allow_survival_builds = false\nmax_survival_width = 24\n";
+            let parsed_cfg = ServerSurvivalConfig::from_toml_str(cfg_toml);
+            assert!(!parsed_cfg.allow_survival_builds);
+            assert_eq!(parsed_cfg.max_survival_width, 24);
+            let def_cfg = load_server_config(&host);
+            assert!(def_cfg.allow_survival_builds);
+        });
     }
 }

@@ -2,19 +2,20 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static CMD_BUILD_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use mod_api::{
-    BlockEdit, BlockKey, BlockRun, BlockState, BossBarColor, BossBarRef, Command,
+    BlockEdit, BlockFace, BlockKey, BlockRun, BlockState, BossBarColor, BossBarRef, Command,
     CommandArgumentValue, CommandSource, ConfigPath, Direction, Flow, Heightmap, HostBlockStates,
-    IPayloadContext, PlayerRef, RegisterCommandsEvent, RunModCommandEvent, ScheduledTaskEvent,
-    ServerHost, StateConstraint, TabCompleteEvent, Tag, Text,
+    IPayloadContext, Identifier, ItemStack, PlayerRef, RegisterCommandsEvent, RunModCommandEvent,
+    ScheduledTaskEvent, ServerHost, StateConstraint, TabCompleteEvent, Tag, Text,
 };
 
 use crate::gen_common::{
-    BannerStyle, LecternBookKind, LivingEntityKind, LivingPlan, SignPurpose,
+    BannerStyle, LecternBookKind, LivingEntityKind, LivingPlan, SignPurpose, host_block_id,
+    host_item_id, is_air_like_id, resolve_planned_survival_items, survival_banned_replacement,
 };
 use crate::generator::{GeneratedBlueprint, PlannedBlock};
 use crate::model::{
@@ -29,12 +30,234 @@ pub const BATCH_TASK_TOKEN: u64 = 0x4247_5F42_4154_4348; // "BG_BATCH"
 const MAX_RUNS_PER_BATCH: usize = 3000;
 const MAX_UNDO_HISTORY_PER_PLAYER: usize = 5;
 const MIN_NETWORK_BUILD_INTERVAL: Duration = Duration::from_millis(350);
+const SERVER_CONFIG_FILE: &str = "building_generator.toml";
+
+/// Server-wide fair-play and anti-grief configuration (`config/building_generator.toml`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ServerSurvivalConfig {
+    pub allow_survival_builds: bool,
+    pub allow_survival_undo: bool,
+    pub allow_survival_roads: bool,
+    pub allow_survival_ender_chest: bool,
+    pub allow_survival_excavation: bool,
+    pub forbid_survival_ores_and_loot: bool,
+    pub creative_requires_op: bool,
+    pub max_survival_width: u16,
+    pub max_survival_depth: u16,
+    pub max_survival_height: u16,
+    pub max_survival_blocks: usize,
+    pub max_survival_reach: i32,
+    pub max_survival_road_span: i32,
+    pub max_survival_undo_seconds: u64,
+    pub survival_cooldown_seconds: u64,
+}
+
+impl Default for ServerSurvivalConfig {
+    fn default() -> Self {
+        Self {
+            allow_survival_builds: true,
+            allow_survival_undo: true,
+            allow_survival_roads: true,
+            allow_survival_ender_chest: true,
+            allow_survival_excavation: true,
+            forbid_survival_ores_and_loot: true,
+            creative_requires_op: true,
+            max_survival_width: 48,
+            max_survival_depth: 48,
+            max_survival_height: 32,
+            max_survival_blocks: 8192,
+            max_survival_reach: 64,
+            max_survival_road_span: 80,
+            max_survival_undo_seconds: 600,
+            survival_cooldown_seconds: 3,
+        }
+    }
+}
+
+impl ServerSurvivalConfig {
+    pub fn to_toml_string(&self) -> String {
+        format!(
+            "# Building Generator Server Fair-Play Config (v{})\n\
+             # Controls Creative vs Survival behavior on multiplayer servers.\n\n\
+             allow_survival_builds = {}\n\
+             allow_survival_undo = {}\n\
+             allow_survival_roads = {}\n\
+             allow_survival_ender_chest = {}\n\
+             allow_survival_excavation = {}\n\
+             forbid_survival_ores_and_loot = {}\n\
+             creative_requires_op = {}\n\
+             max_survival_width = {}\n\
+             max_survival_depth = {}\n\
+             max_survival_height = {}\n\
+             max_survival_blocks = {}\n\
+             max_survival_reach = {}\n\
+             max_survival_road_span = {}\n\
+             max_survival_undo_seconds = {}\n\
+             survival_cooldown_seconds = {}\n",
+            crate::model::MOD_VERSION,
+            self.allow_survival_builds,
+            self.allow_survival_undo,
+            self.allow_survival_roads,
+            self.allow_survival_ender_chest,
+            self.allow_survival_excavation,
+            self.forbid_survival_ores_and_loot,
+            self.creative_requires_op,
+            self.max_survival_width,
+            self.max_survival_depth,
+            self.max_survival_height,
+            self.max_survival_blocks,
+            self.max_survival_reach,
+            self.max_survival_road_span,
+            self.max_survival_undo_seconds,
+            self.survival_cooldown_seconds,
+        )
+    }
+
+    pub fn from_toml_str(raw: &str) -> Self {
+        let mut cfg = Self::default();
+        for line in raw.lines() {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            let Some((k, v)) = trimmed.split_once('=') else {
+                continue;
+            };
+            let key = k.trim();
+            let val = v.trim().trim_matches('"');
+            let parse_bool = |s: &str| match s.to_ascii_lowercase().as_str() {
+                "true" | "1" | "yes" | "on" => Some(true),
+                "false" | "0" | "no" | "off" => Some(false),
+                _ => None,
+            };
+            match key {
+                "allow_survival_builds" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.allow_survival_builds = b;
+                    }
+                }
+                "allow_survival_undo" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.allow_survival_undo = b;
+                    }
+                }
+                "allow_survival_roads" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.allow_survival_roads = b;
+                    }
+                }
+                "allow_survival_ender_chest" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.allow_survival_ender_chest = b;
+                    }
+                }
+                "allow_survival_excavation" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.allow_survival_excavation = b;
+                    }
+                }
+                "forbid_survival_ores_and_loot" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.forbid_survival_ores_and_loot = b;
+                    }
+                }
+                "creative_requires_op" => {
+                    if let Some(b) = parse_bool(val) {
+                        cfg.creative_requires_op = b;
+                    }
+                }
+                "max_survival_width" => {
+                    if let Ok(n) = val.parse::<u16>() {
+                        cfg.max_survival_width = n.clamp(7, 96);
+                    }
+                }
+                "max_survival_depth" => {
+                    if let Ok(n) = val.parse::<u16>() {
+                        cfg.max_survival_depth = n.clamp(7, 96);
+                    }
+                }
+                "max_survival_height" => {
+                    if let Ok(n) = val.parse::<u16>() {
+                        cfg.max_survival_height = n.clamp(5, 48);
+                    }
+                }
+                "max_survival_blocks" => {
+                    if let Ok(n) = val.parse::<usize>() {
+                        cfg.max_survival_blocks = n.clamp(64, 250_000);
+                    }
+                }
+                "max_survival_reach" => {
+                    if let Ok(n) = val.parse::<i32>() {
+                        cfg.max_survival_reach = n.clamp(8, 256);
+                    }
+                }
+                "max_survival_road_span" => {
+                    if let Ok(n) = val.parse::<i32>() {
+                        cfg.max_survival_road_span = n.clamp(8, 160);
+                    }
+                }
+                "max_survival_undo_seconds" => {
+                    if let Ok(n) = val.parse::<u64>() {
+                        cfg.max_survival_undo_seconds = n.min(86_400);
+                    }
+                }
+                "survival_cooldown_seconds" => {
+                    if let Ok(n) = val.parse::<u64>() {
+                        cfg.survival_cooldown_seconds = n.min(300);
+                    }
+                }
+                _ => {}
+            }
+        }
+        cfg
+    }
+
+    pub fn wire_summary(&self) -> String {
+        format!(
+            "__SURVIVAL_CFG__:{}:{}:{}:{}:{}:{}:{}:{}",
+            u8::from(self.allow_survival_builds),
+            u8::from(self.allow_survival_undo),
+            u8::from(self.allow_survival_roads),
+            u8::from(self.allow_survival_ender_chest),
+            self.max_survival_width,
+            self.max_survival_depth,
+            self.max_survival_height,
+            self.max_survival_blocks,
+        )
+    }
+}
+
+pub fn load_server_config(host: &dyn ServerHost) -> ServerSurvivalConfig {
+    let Ok(path) = ConfigPath::new(SERVER_CONFIG_FILE) else {
+        return ServerSurvivalConfig::default();
+    };
+    let files = host.config_files();
+    match files.read(&path) {
+        Ok(bytes) => String::from_utf8(bytes)
+            .map(|s| ServerSurvivalConfig::from_toml_str(&s))
+            .unwrap_or_default(),
+        Err(_) => {
+            let def = ServerSurvivalConfig::default();
+            let _ = files.write(&path, def.to_toml_string().as_bytes());
+            def
+        }
+    }
+}
+
+fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 #[derive(Clone)]
 struct UndoEntry {
     dimension: String,
     previous_blocks: Vec<([i32; 3], BlockState)>,
     spawned_entities: Vec<u32>,
+    survival_charged: bool,
+    expected_placed: Vec<BlockState>,
+    pos_cost_items: Vec<String>,
+    pos_cost_refs: Vec<(u16, u8)>,
+    extra_cost_refs: Vec<(usize, u16, u8)>,
+    created_epoch_secs: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,8 +366,75 @@ fn tr<'a>(lang: UiLang, en: &'a str, ru: &'a str) -> &'a str {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BuildAccessMode {
+    CreativeFree,
+    SurvivalFairPlay,
+}
+
+fn deny_msg(msg: impl Into<String>) -> BuildResponse {
+    BuildResponse {
+        ok: false,
+        blocks_changed: 0,
+        message: msg.into(),
+    }
+}
+
+pub(crate) fn evaluate_build_access(
+    host: &dyn ServerHost,
+    player: Option<PlayerRef>,
+    cfg: &ServerSurvivalConfig,
+    lang: UiLang,
+    is_road: bool,
+    is_history: bool,
+) -> Result<BuildAccessMode, BuildResponse> {
+    let Some(p) = player else {
+        return Ok(BuildAccessMode::CreativeFree);
+    };
+    if p.is_spectator(host) == Some(true) || p.may_build(host) == Some(false) {
+        return Err(deny_msg(tr(
+            lang,
+            "Adventure or Spectator mode cannot place structures.",
+            "В режиме приключения или наблюдателя нельзя возводить постройки.",
+        )));
+    }
+    let perm = p.permission_level(host).unwrap_or(0);
+    let is_creative = p.is_creative(host);
+    let has_inf = p.has_infinite_materials(host);
+    let player_creative = matches!(is_creative, Some(true))
+        || matches!(has_inf, Some(true))
+        || (is_creative.is_none() && perm >= 2);
+    if player_creative && (!cfg.creative_requires_op || perm >= 2) {
+        return Ok(BuildAccessMode::CreativeFree);
+    }
+
+    if !cfg.allow_survival_builds {
+        return Err(deny_msg(tr(
+            lang,
+            "Survival generation is disabled in server config (building_generator.toml).",
+            "Генерация в режиме выживания отключена в конфигурации сервера (building_generator.toml).",
+        )));
+    }
+    if is_road && !cfg.allow_survival_roads {
+        return Err(deny_msg(tr(
+            lang,
+            "Survival road generation is disabled in server config.",
+            "Постройка дорог в выживании отключена в конфигурации сервера.",
+        )));
+    }
+    if is_history && !cfg.allow_survival_undo {
+        return Err(deny_msg(tr(
+            lang,
+            "Survival Undo/Redo is disabled in server config.",
+            "Отмена/возврат построек (Undo/Redo) в выживании отключены настройками сервера.",
+        )));
+    }
+    Ok(BuildAccessMode::SurvivalFairPlay)
+}
+
 pub fn player_has_build_permission(host: &dyn ServerHost, player: PlayerRef) -> bool {
-    player.permission_level(host).is_some_and(|lvl| lvl >= 2)
+    let cfg = load_server_config(host);
+    evaluate_build_access(host, Some(player), &cfg, UiLang::En, false, false).is_ok()
 }
 
 fn deny_permission_response(lang: UiLang) -> BuildResponse {
@@ -165,10 +455,11 @@ fn check_network_action_allowed(
     player: PlayerRef,
     lang: UiLang,
     check_build_rate: bool,
-) -> Result<(), BuildResponse> {
-    if !player_has_build_permission(host, player) {
-        return Err(deny_permission_response(lang));
-    }
+    is_road: bool,
+    is_history: bool,
+) -> Result<(ServerSurvivalConfig, BuildAccessMode), BuildResponse> {
+    let cfg = load_server_config(host);
+    let mode = evaluate_build_access(host, Some(player), &cfg, lang, is_road, is_history)?;
     if check_build_rate {
         let uid = player.uuid();
         let active_job = with_pending_jobs(|q| q.iter().any(|j| j.player_uuid == Some(uid)));
@@ -184,11 +475,17 @@ fn check_network_action_allowed(
                 .to_owned(),
             });
         }
+        let min_gap = match mode {
+            BuildAccessMode::CreativeFree => MIN_NETWORK_BUILD_INTERVAL,
+            BuildAccessMode::SurvivalFairPlay => {
+                Duration::from_secs(cfg.survival_cooldown_seconds).max(MIN_NETWORK_BUILD_INTERVAL)
+            }
+        };
         let mut guard = LAST_BUILD_AT.lock().unwrap_or_else(|e| e.into_inner());
         let map = guard.get_or_insert_with(HashMap::new);
         let now = Instant::now();
         if let Some(&prev) = map.get(&uid)
-            && now.saturating_duration_since(prev) < MIN_NETWORK_BUILD_INTERVAL
+            && now.saturating_duration_since(prev) < min_gap
         {
             return Err(BuildResponse {
                 ok: false,
@@ -203,7 +500,7 @@ fn check_network_action_allowed(
         }
         map.insert(uid, now);
     }
-    Ok(())
+    Ok((cfg, mode))
 }
 
 #[cfg(test)]
@@ -491,6 +788,625 @@ fn retain_complete_doors(blocks: &mut std::collections::BTreeMap<[i32; 3], Plann
     for pos in drop_coords {
         blocks.remove(&pos);
     }
+}
+
+fn retain_complete_beds(blocks: &mut std::collections::BTreeMap<[i32; 3], PlannedBlock>) {
+    let drop_coords: Vec<[i32; 3]> = blocks
+        .iter()
+        .filter_map(|(&[x, y, z], blk)| {
+            if !blk.block_id.ends_with("_bed") {
+                return None;
+            }
+            let has_partner = [[x + 1, y, z], [x - 1, y, z], [x, y, z + 1], [x, y, z - 1]]
+                .iter()
+                .any(|p| blocks.get(p).is_some_and(|b| b.block_id == blk.block_id));
+            if has_partner {
+                None
+            } else {
+                Some([x, y, z])
+            }
+        })
+        .collect();
+    for pos in drop_coords {
+        blocks.remove(&pos);
+    }
+}
+
+fn is_protected_survival_world_block(host: &dyn ServerHost, state: BlockState) -> bool {
+    let states = host.block_states();
+    if states.destroy_speed(state).is_some_and(|s| s < 0.0) {
+        return true;
+    }
+    if states.has_block_entity(state) == Some(true) {
+        return true;
+    }
+    let Some(raw) = host.block_state_string(state) else {
+        return false;
+    };
+    let bid = raw.split('[').next().unwrap_or(raw.as_str());
+    if bid.ends_with("_ore") || bid.ends_with("_shulker_box") || bid.ends_with("_bed") {
+        return true;
+    }
+    matches!(
+        bid,
+        "minecraft:bedrock"
+            | "minecraft:barrier"
+            | "minecraft:spawner"
+            | "minecraft:trial_spawner"
+            | "minecraft:vault"
+            | "minecraft:end_portal_frame"
+            | "minecraft:end_portal"
+            | "minecraft:end_gateway"
+            | "minecraft:nether_portal"
+            | "minecraft:command_block"
+            | "minecraft:chain_command_block"
+            | "minecraft:repeating_command_block"
+            | "minecraft:structure_block"
+            | "minecraft:jigsaw"
+            | "minecraft:reinforced_deepslate"
+            | "minecraft:budding_amethyst"
+            | "minecraft:chest"
+            | "minecraft:trapped_chest"
+            | "minecraft:ender_chest"
+            | "minecraft:barrel"
+            | "minecraft:furnace"
+            | "minecraft:blast_furnace"
+            | "minecraft:smoker"
+            | "minecraft:hopper"
+            | "minecraft:dropper"
+            | "minecraft:dispenser"
+            | "minecraft:brewing_stand"
+            | "minecraft:beacon"
+            | "minecraft:conduit"
+            | "minecraft:enchanting_table"
+            | "minecraft:anvil"
+            | "minecraft:chipped_anvil"
+            | "minecraft:damaged_anvil"
+            | "minecraft:dragon_egg"
+            | "minecraft:obsidian"
+            | "minecraft:crying_obsidian"
+            | "minecraft:ancient_debris"
+    )
+}
+
+fn is_replaceable_world_block(host: &dyn ServerHost, state: BlockState) -> bool {
+    if host.block_states().replaceable(state) == Some(true) {
+        return true;
+    }
+    let Some(raw) = host.block_state_string(state) else {
+        return false;
+    };
+    let bid = raw.split('[').next().unwrap_or(raw.as_str());
+    matches!(
+        bid,
+        "minecraft:air"
+            | "minecraft:cave_air"
+            | "minecraft:void_air"
+            | "minecraft:water"
+            | "minecraft:short_grass"
+            | "minecraft:tall_grass"
+            | "minecraft:fern"
+            | "minecraft:large_fern"
+            | "minecraft:dead_bush"
+            | "minecraft:vine"
+            | "minecraft:snow"
+            | "minecraft:seagrass"
+            | "minecraft:tall_seagrass"
+            | "minecraft:kelp"
+            | "minecraft:kelp_plant"
+    )
+}
+
+fn is_container_block_state(host: &dyn ServerHost, state: BlockState) -> bool {
+    let Some(raw) = host.block_state_string(state) else {
+        return false;
+    };
+    let bid = raw.split('[').next().unwrap_or(raw.as_str());
+    bid.ends_with("_shulker_box")
+        || matches!(
+            bid,
+            "minecraft:chest"
+                | "minecraft:trapped_chest"
+                | "minecraft:barrel"
+                | "minecraft:furnace"
+                | "minecraft:blast_furnace"
+                | "minecraft:smoker"
+                | "minecraft:hopper"
+                | "minecraft:dropper"
+                | "minecraft:dispenser"
+                | "minecraft:brewing_stand"
+                | "minecraft:lectern"
+                | "minecraft:chiseled_bookshelf"
+                | "minecraft:decorated_pot"
+                | "minecraft:crafter"
+        )
+}
+
+fn has_non_empty_container_items(host: &dyn ServerHost, dimension: &str, pos: [i32; 3]) -> bool {
+    let Some(level) = host.level(dimension) else {
+        return false;
+    };
+    let Some(be) = host.block_entity(level, pos) else {
+        return false;
+    };
+    let Some(data) = be.data(host) else {
+        return false;
+    };
+    data.iter().any(|(k, v)| {
+        let ks = k.to_string_lossy();
+        (ks == "Items" || ks == "Book")
+            && match v {
+                Tag::List(items) => !items.is_empty(),
+                Tag::Compound(_) => true,
+                _ => false,
+            }
+    })
+}
+
+fn point_to_aabb_distance_sq(p: [f64; 3], min: [i32; 3], max_excl: [i32; 3]) -> f64 {
+    let dx = if p[0] < f64::from(min[0]) {
+        f64::from(min[0]) - p[0]
+    } else if p[0] > f64::from(max_excl[0]) {
+        p[0] - f64::from(max_excl[0])
+    } else {
+        0.0
+    };
+    let dy = if p[1] < f64::from(min[1]) {
+        f64::from(min[1]) - p[1]
+    } else if p[1] > f64::from(max_excl[1]) {
+        p[1] - f64::from(max_excl[1])
+    } else {
+        0.0
+    };
+    let dz = if p[2] < f64::from(min[2]) {
+        f64::from(min[2]) - p[2]
+    } else if p[2] > f64::from(max_excl[2]) {
+        p[2] - f64::from(max_excl[2])
+    } else {
+        0.0
+    };
+    dx * dx + dy * dy + dz * dz
+}
+
+fn check_survival_area_permissions(
+    host: &dyn ServerHost,
+    player: PlayerRef,
+    min: [i32; 3],
+    max_excl: [i32; 3],
+    cfg: &ServerSurvivalConfig,
+    lang: UiLang,
+) -> Result<(), BuildResponse> {
+    if let Some(ppos) = player.entity().position(host) {
+        let dist = point_to_aabb_distance_sq(ppos, min, max_excl).sqrt();
+        if dist > f64::from(cfg.max_survival_reach) {
+            return Err(deny_msg(match lang {
+                UiLang::En => format!(
+                    "Target area is too far ({dist:.0}m > max {}m in Survival).",
+                    cfg.max_survival_reach
+                ),
+                UiLang::Ru => format!(
+                    "Область слишком далеко ({dist:.0}м > макс. {}м в выживании).",
+                    cfg.max_survival_reach
+                ),
+            }));
+        }
+    }
+
+    if let Some(probe_item) = Identifier::parse("minecraft:cobblestone")
+        .ok()
+        .and_then(|id| host.item_key(&id))
+    {
+        let stack = ItemStack::of(probe_item);
+        let x0 = min[0];
+        let x1 = (max_excl[0] - 1).max(x0);
+        let y0 = min[1];
+        let ym = ((min[1] + max_excl[1]) / 2).max(y0);
+        let z0 = min[2];
+        let z1 = (max_excl[2] - 1).max(z0);
+        let cx = (x0 + x1) / 2;
+        let cz = (z0 + z1) / 2;
+        let probes = [
+            [x0, y0, z0],
+            [x1, y0, z0],
+            [x0, y0, z1],
+            [x1, y0, z1],
+            [cx, y0, cz],
+            [x0, ym, z0],
+            [x1, ym, z1],
+        ];
+        for spos in probes {
+            if player.may_use_item_at(host, spos, BlockFace::Up, &stack) == Some(false) {
+                return Err(deny_msg(match lang {
+                    UiLang::En => format!(
+                        "Protected area: cannot build at ({}, {}, {}).",
+                        spos[0], spos[1], spos[2]
+                    ),
+                    UiLang::Ru => format!(
+                        "Защищённая зона: здесь нельзя строить ({}, {}, {}).",
+                        spos[0], spos[1], spos[2]
+                    ),
+                }));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn collect_player_item_totals(
+    host: &dyn ServerHost,
+    player: PlayerRef,
+    include_ender: bool,
+) -> HashMap<String, u32> {
+    let mut totals: HashMap<String, u32> = HashMap::new();
+    if let Some(slots) = player.inventory_slots(host) {
+        for (slot, stack) in slots {
+            if (slot <= 35 || slot == 40)
+                && let Some(id) = host_item_id(host, stack.item())
+            {
+                *totals.entry(id).or_insert(0) += stack.count();
+            }
+        }
+    }
+    if include_ender && let Some(ec_slots) = player.ender_chest(host) {
+        for (slot, stack) in ec_slots {
+            if slot <= 26
+                && let Some(id) = host_item_id(host, stack.item())
+            {
+                *totals.entry(id).or_insert(0) += stack.count();
+            }
+        }
+    }
+    totals
+}
+
+fn format_missing_items_message(lang: UiLang, missing: &[(String, u32)]) -> String {
+    let total_missing_types = missing.len();
+    let total_missing_items: u32 = missing.iter().map(|(_, c)| *c).sum();
+    let top_list: Vec<String> = missing
+        .iter()
+        .take(5)
+        .map(|(id, cnt)| {
+            let short = id.strip_prefix("minecraft:").unwrap_or(id.as_str());
+            format!("{short} x{cnt}")
+        })
+        .collect();
+    let extra = if total_missing_types > 5 {
+        match lang {
+            UiLang::En => format!(" (+{} more types)", total_missing_types - 5),
+            UiLang::Ru => format!(" (и ещё {} видов)", total_missing_types - 5),
+        }
+    } else {
+        String::new()
+    };
+    match lang {
+        UiLang::En => format!(
+            "Not enough materials ({total_missing_items} needed): {}{extra}. Check BOM in F8!",
+            top_list.join(", ")
+        ),
+        UiLang::Ru => format!(
+            "Не хватает материалов (нужно ещё {total_missing_items}): {}{extra}. См. смету в F8!",
+            top_list.join(", ")
+        ),
+    }
+}
+
+fn consume_survival_items(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    required: &[(String, u32)],
+    needs_water_bucket: bool,
+    include_ender: bool,
+    lang: UiLang,
+) -> Result<(), BuildResponse> {
+    let available = collect_player_item_totals(host, player, include_ender);
+    if needs_water_bucket && available.get("minecraft:water_bucket").copied().unwrap_or(0) == 0 {
+        return Err(deny_msg(tr(
+            lang,
+            "Need at least 1 Water Bucket (minecraft:water_bucket) to place water.",
+            "Для размещения воды нужно иметь при себе хотя бы 1 ведро воды (water_bucket).",
+        )));
+    }
+
+    let mut missing: Vec<(String, u32)> = Vec::new();
+    for (item_id, need) in required {
+        if *need == 0 {
+            continue;
+        }
+        let have = available.get(item_id).copied().unwrap_or(0);
+        if have < *need {
+            missing.push((item_id.clone(), *need - have));
+        }
+    }
+    if !missing.is_empty() {
+        missing.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        return Err(deny_msg(format_missing_items_message(lang, &missing)));
+    }
+
+    if required.iter().all(|(_, c)| *c == 0) {
+        return Ok(());
+    }
+
+    let mut remaining: HashMap<String, u32> = required
+        .iter()
+        .filter(|(_, c)| *c > 0)
+        .map(|(k, c)| (k.clone(), *c))
+        .collect();
+
+    // Main inventory (0..=35), then offhand (40), then Ender Chest (0..=26) if allowed.
+    let mut plan: Vec<(bool, u32, ItemStack, Option<ItemStack>)> = Vec::new();
+    if let Some(inv) = player.inventory_slots(host) {
+        let mut main_slots: Vec<(u32, ItemStack)> = inv
+            .into_iter()
+            .filter(|(s, _)| *s <= 35 || *s == 40)
+            .collect();
+        main_slots.sort_by_key(|(s, _)| if *s == 40 { 100 } else { *s });
+        for (slot, stack) in main_slots {
+            let Some(id) = host_item_id(host, stack.item()) else {
+                continue;
+            };
+            let Some(need) = remaining.get_mut(id.as_str()) else {
+                continue;
+            };
+            if *need == 0 {
+                continue;
+            }
+            let take = stack.count().min(*need);
+            if take == 0 {
+                continue;
+            }
+            *need -= take;
+            let next = if stack.count() > take {
+                Some(ItemStack::new(stack.item(), stack.count() - take).unwrap_or_else(|| {
+                    let mut c = stack.clone();
+                    let _ = c.set_count(stack.count() - take);
+                    c
+                }))
+            } else {
+                None
+            };
+            plan.push((false, slot, stack, next));
+        }
+    }
+
+    if include_ender
+        && remaining.values().any(|&v| v > 0)
+        && let Some(ec) = player.ender_chest(host)
+    {
+        for (slot, stack) in ec {
+            if slot > 26 {
+                continue;
+            }
+            let Some(id) = host_item_id(host, stack.item()) else {
+                continue;
+            };
+            let Some(need) = remaining.get_mut(id.as_str()) else {
+                continue;
+            };
+            if *need == 0 {
+                continue;
+            }
+            let take = stack.count().min(*need);
+            if take == 0 {
+                continue;
+            }
+            *need -= take;
+            let next = if stack.count() > take {
+                Some(ItemStack::new(stack.item(), stack.count() - take).unwrap_or_else(|| {
+                    let mut c = stack.clone();
+                    let _ = c.set_count(stack.count() - take);
+                    c
+                }))
+            } else {
+                None
+            };
+            plan.push((true, slot, stack, next));
+        }
+    }
+
+    if remaining.values().any(|&v| v > 0) {
+        return Err(deny_msg(tr(
+            lang,
+            "Inventory changed before build could start; check materials and retry.",
+            "Инвентарь изменился до начала строительства; проверьте ресурсы и повторите.",
+        )));
+    }
+
+    let mut applied: Vec<(bool, u32, ItemStack)> = Vec::with_capacity(plan.len());
+    for (is_ender, slot, prev_stack, next_stack) in plan {
+        let res = if is_ender {
+            player.set_ender_chest_slot(host, slot, next_stack)
+        } else {
+            player.set_inventory_slot(host, slot, next_stack)
+        };
+        if let Err(err) = res {
+            for (r_ec, r_slot, r_prev) in applied.into_iter().rev() {
+                if r_ec {
+                    let _ = player.set_ender_chest_slot(host, r_slot, Some(r_prev));
+                } else {
+                    let _ = player.set_inventory_slot(host, r_slot, Some(r_prev));
+                }
+            }
+            return Err(deny_msg(match lang {
+                UiLang::En => format!("Could not consume survival items ({err:?})."),
+                UiLang::Ru => format!("Не удалось списать предметы из инвентаря ({err:?})."),
+            }));
+        }
+        applied.push((is_ender, slot, prev_stack));
+    }
+
+    Ok(())
+}
+
+fn give_survival_items(
+    host: &mut dyn ServerHost,
+    player: PlayerRef,
+    items: &[(String, u32)],
+) -> u32 {
+    let mut given_total = 0u32;
+    for (item_id, count) in items {
+        let mut left = *count;
+        if left == 0 {
+            continue;
+        }
+        let Ok(ident) = Identifier::parse(item_id) else {
+            continue;
+        };
+        let Some(item_key) = host.item_key(&ident) else {
+            continue;
+        };
+        let max_stack = host.max_stack_size(item_key).unwrap_or(64).clamp(1, 64);
+        while left > 0 {
+            let chunk = left.min(max_stack);
+            if let Some(stack) = ItemStack::new(item_key, chunk) {
+                if player.give_stack(host, stack).is_ok() {
+                    given_total = given_total.saturating_add(chunk);
+                }
+            }
+            left -= chunk;
+        }
+    }
+    given_total
+}
+
+fn sanitize_and_filter_survival_blueprint(
+    host: &dyn ServerHost,
+    player: PlayerRef,
+    dimension: &str,
+    bp: &mut GeneratedBlueprint,
+    air_only: bool,
+    cfg: &ServerSurvivalConfig,
+    is_road: bool,
+    lang: UiLang,
+) -> Result<(), BuildResponse> {
+    if !is_road
+        && (bp.width > cfg.max_survival_width
+            || bp.depth > cfg.max_survival_depth
+            || bp.height > cfg.max_survival_height)
+    {
+        return Err(deny_msg(match lang {
+            UiLang::En => format!(
+                "Size {}x{}x{} exceeds server Survival limit ({}x{}x{}).",
+                bp.width,
+                bp.depth,
+                bp.height,
+                cfg.max_survival_width,
+                cfg.max_survival_depth,
+                cfg.max_survival_height
+            ),
+            UiLang::Ru => format!(
+                "Размер {}x{}x{} превышает лимит сервера для выживания ({}x{}x{}).",
+                bp.width,
+                bp.depth,
+                bp.height,
+                cfg.max_survival_width,
+                cfg.max_survival_depth,
+                cfg.max_survival_height
+            ),
+        }));
+    }
+
+    let box_min = bp.origin;
+    let box_max = [
+        bp.origin[0] + i32::from(bp.width),
+        bp.origin[1] + i32::from(bp.height),
+        bp.origin[2] + i32::from(bp.depth),
+    ];
+    check_survival_area_permissions(host, player, box_min, box_max, cfg, lang)?;
+
+    if cfg.forbid_survival_ores_and_loot {
+        bp.living.entities.clear();
+        bp.living.lecterns.clear();
+        bp.living.banners.clear();
+        for planned in bp.blocks.values_mut() {
+            if let Some(rep) = survival_banned_replacement(&planned.block_id) {
+                planned.block_id = rep.to_owned();
+                planned.props.clear();
+            }
+        }
+    }
+
+    let Some(level) = host.level(dimension) else {
+        return Err(deny_msg(tr(
+            lang,
+            "Target dimension not loaded.",
+            "Целевое измерение не загружено.",
+        )));
+    };
+
+    // Strip no-op positions, protected existing world blocks (bedrock, chests, ores),
+    // and solid-block overwriting if excavation is forbidden.
+    let air_keys = collect_air_keys(host);
+    let mut key_cache: HashMap<String, Option<BlockKey>> = HashMap::new();
+    let orig = bp.origin;
+    bp.blocks.retain(|&[lx, ly, lz], planned| {
+        let pos = [orig[0] + lx, orig[1] + ly, orig[2] + lz];
+        let Some(existing) = level.block_state(host, pos) else {
+            return false;
+        };
+        if is_protected_survival_world_block(host, existing) {
+            return false;
+        }
+        let target_is_air = is_air_like_id(&planned.block_id);
+        if air_only && (target_is_air || !air_keys.contains(&existing.block())) {
+            return false;
+        }
+        if !cfg.allow_survival_excavation && !is_replaceable_world_block(host, existing) {
+            return false;
+        }
+        if let Ok(target_state) = resolve_planned_state(host, &mut key_cache, planned)
+            && target_state == existing
+        {
+            return false;
+        }
+        true
+    });
+
+    // Early-game Survival friendly helper: if player lacks Silk Touch `grass_block`,
+    // convert deficit `minecraft:grass_block` to `minecraft:dirt` (places real dirt, costs dirt).
+    let need_grass: u32 = bp
+        .blocks
+        .values()
+        .filter(|b| b.block_id == "minecraft:grass_block")
+        .count() as u32;
+    if need_grass > 0 {
+        let avail = collect_player_item_totals(host, player, cfg.allow_survival_ender_chest);
+        let have_grass = avail.get("minecraft:grass_block").copied().unwrap_or(0);
+        if have_grass < need_grass {
+            let mut keep_grass = have_grass;
+            for planned in bp.blocks.values_mut() {
+                if planned.block_id == "minecraft:grass_block" {
+                    if keep_grass > 0 {
+                        keep_grass -= 1;
+                    } else {
+                        planned.block_id = "minecraft:dirt".to_owned();
+                        planned.props.clear();
+                    }
+                }
+            }
+        }
+    }
+
+    retain_complete_doors(&mut bp.blocks);
+    retain_complete_beds(&mut bp.blocks);
+
+    let non_air = bp
+        .blocks
+        .values()
+        .filter(|b| !is_air_like_id(&b.block_id))
+        .count();
+    if non_air > cfg.max_survival_blocks {
+        return Err(deny_msg(match lang {
+            UiLang::En => format!(
+                "Structure needs {non_air} blocks, exceeding server Survival limit ({}).",
+                cfg.max_survival_blocks
+            ),
+            UiLang::Ru => format!(
+                "Постройка требует {non_air} бл., что больше лимита сервера ({}).",
+                cfg.max_survival_blocks
+            ),
+        }));
+    }
+    Ok(())
 }
 
 /// Curates deterministic thematic supplies and names for placed chests, barrels, furnaces, smokers, and brewing stands.
@@ -1501,6 +2417,145 @@ fn apply_outer_halo_blend(
     }
 }
 
+fn build_survival_undo_entry(
+    host: &dyn ServerHost,
+    dimension: &str,
+    bp: &GeneratedBlueprint,
+    survival_charged: bool,
+) -> Option<(UndoEntry, Vec<(String, u32)>, bool)> {
+    let level = host.level(dimension)?;
+    let mut previous_blocks = Vec::with_capacity(bp.blocks.len());
+    let mut expected_placed = if survival_charged {
+        Vec::with_capacity(bp.blocks.len())
+    } else {
+        Vec::new()
+    };
+    let mut pos_cost_items: Vec<String> = Vec::new();
+    let mut item_to_idx: HashMap<String, u16> = HashMap::new();
+    let mut pos_cost_refs: Vec<(u16, u8)> = if survival_charged {
+        Vec::with_capacity(bp.blocks.len())
+    } else {
+        Vec::new()
+    };
+    let mut extra_cost_refs: Vec<(usize, u16, u8)> = Vec::new();
+    let mut required_totals: HashMap<String, u32> = HashMap::new();
+    let mut needs_water_bucket = false;
+    let mut key_cache: HashMap<String, Option<BlockKey>> = HashMap::new();
+
+    let mut intern_item = |name: String| -> u16 {
+        if let Some(&idx) = item_to_idx.get(&name) {
+            idx
+        } else {
+            let idx = u16::try_from(pos_cost_items.len()).unwrap_or(u16::MAX - 1);
+            if usize::from(idx) == pos_cost_items.len() {
+                pos_cost_items.push(name.clone());
+                item_to_idx.insert(name, idx);
+            }
+            idx
+        }
+    };
+
+    // Track paired doors/beds without blockstate props cleanly as well as explicit lower/foot props.
+    let mut seen_doors_without_props: HashSet<[i32; 3]> = HashSet::new();
+    let mut seen_beds_without_props: HashSet<[i32; 3]> = HashSet::new();
+
+    for (&[lx, ly, lz], planned) in &bp.blocks {
+        let pos = [bp.origin[0] + lx, bp.origin[1] + ly, bp.origin[2] + lz];
+        let Some(prev) = level.block_state(host, pos) else {
+            continue;
+        };
+        if survival_charged {
+            let target_state = resolve_planned_state(host, &mut key_cache, planned)
+                .ok()
+                .unwrap_or(prev);
+            let out_idx = previous_blocks.len();
+            expected_placed.push(target_state);
+
+            let bid = planned.block_id.as_str();
+            let door_partner_paid = if bid.ends_with("_door")
+                && !planned.props.iter().any(|&(k, _)| k == "half")
+            {
+                let below = [lx, ly - 1, lz];
+                if seen_doors_without_props.contains(&below) {
+                    true
+                } else {
+                    seen_doors_without_props.insert([lx, ly, lz]);
+                    false
+                }
+            } else {
+                false
+            };
+            let bed_partner_paid = if bid.ends_with("_bed")
+                && !planned.props.iter().any(|&(k, _)| k == "part")
+            {
+                let has_seen_neighbor = [
+                    [lx - 1, ly, lz],
+                    [lx + 1, ly, lz],
+                    [lx, ly, lz - 1],
+                    [lx, ly, lz + 1],
+                ]
+                .iter()
+                .any(|p| seen_beds_without_props.contains(p));
+                if has_seen_neighbor {
+                    true
+                } else {
+                    seen_beds_without_props.insert([lx, ly, lz]);
+                    false
+                }
+            } else {
+                false
+            };
+
+            let (items, water) = resolve_planned_survival_items(
+                host,
+                bid,
+                &planned.props,
+                door_partner_paid,
+                bed_partner_paid,
+            );
+            needs_water_bucket |= water;
+            for (item_id, cnt) in &items {
+                if *cnt > 0 {
+                    *required_totals.entry(item_id.clone()).or_insert(0) += *cnt;
+                }
+            }
+            if let Some((first_id, first_cnt)) = items.first() {
+                let idx = intern_item(first_id.clone());
+                let c = (*first_cnt).min(u32::from(u8::MAX)) as u8;
+                pos_cost_refs.push((idx, c));
+                for (extra_id, extra_cnt) in items.iter().skip(1) {
+                    let eidx = intern_item(extra_id.clone());
+                    let ec = (*extra_cnt).min(u32::from(u8::MAX)) as u8;
+                    extra_cost_refs.push((out_idx, eidx, ec));
+                }
+            } else {
+                pos_cost_refs.push((u16::MAX, 0));
+            }
+        }
+        previous_blocks.push((pos, prev));
+    }
+
+    if previous_blocks.is_empty() {
+        return None;
+    }
+
+    let mut req_vec: Vec<(String, u32)> = required_totals.into_iter().collect();
+    req_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let entry = UndoEntry {
+        dimension: dimension.to_owned(),
+        previous_blocks,
+        spawned_entities: Vec::new(),
+        survival_charged,
+        expected_placed,
+        pos_cost_items,
+        pos_cost_refs,
+        extra_cost_refs,
+        created_epoch_secs: now_epoch_secs(),
+    };
+    Some((entry, req_vec, needs_water_bucket))
+}
+
 fn prepare_undo_and_filter_blueprint(
     host: &dyn ServerHost,
     dimension: &str,
@@ -1525,23 +2580,7 @@ fn prepare_undo_and_filter_blueprint(
         });
     }
     retain_complete_doors(&mut bp.blocks);
-
-    let mut previous_blocks = Vec::with_capacity(bp.blocks.len());
-    for &[lx, ly, lz] in bp.blocks.keys() {
-        let pos = [bp.origin[0] + lx, bp.origin[1] + ly, bp.origin[2] + lz];
-        if let Some(prev) = level.block_state(host, pos) {
-            previous_blocks.push((pos, prev));
-        }
-    }
-    if previous_blocks.is_empty() {
-        None
-    } else {
-        Some(UndoEntry {
-            dimension: dimension.to_owned(),
-            previous_blocks,
-            spawned_entities: Vec::new(),
-        })
-    }
+    build_survival_undo_entry(host, dimension, bp, false).map(|(e, _, _)| e)
 }
 
 fn capture_positions_snapshot(
@@ -1563,6 +2602,12 @@ fn capture_positions_snapshot(
             dimension: dimension.to_owned(),
             previous_blocks: current,
             spawned_entities: Vec::new(),
+            survival_charged: false,
+            expected_placed: Vec::new(),
+            pos_cost_items: Vec::new(),
+            pos_cost_refs: Vec::new(),
+            extra_cost_refs: Vec::new(),
+            created_epoch_secs: now_epoch_secs(),
         })
     }
 }
@@ -1620,7 +2665,8 @@ fn push_history_entry(
     stack.push(entry);
 }
 
-const HISTORY_MAGIC: &[u8; 4] = b"BGH1";
+const HISTORY_MAGIC_V1: &[u8; 4] = b"BGH1";
+const HISTORY_MAGIC: &[u8; 4] = b"BGH2";
 const MAX_PERSIST_BYTES: usize = 48 * 1024 * 1024;
 const MAX_DECODE_CELLS_PER_ENTRY: usize = 2_000_000;
 
@@ -1653,46 +2699,77 @@ fn encode_single_entry(host: &dyn ServerHost, entry: &UndoEntry) -> Option<Vec<u
     let mut state_to_pal: HashMap<BlockState, u16> = HashMap::new();
     let mut name_to_pal: HashMap<String, u16> = HashMap::new();
     let mut palette: Vec<String> = Vec::new();
-    let mut cells: Vec<(i32, i32, i32, u16)> = Vec::with_capacity(entry.previous_blocks.len());
-
-    for &(pos, state) in &entry.previous_blocks {
-        let pal_idx = if let Some(&idx) = state_to_pal.get(&state) {
+    let mut intern_state = |state: BlockState| -> Option<u16> {
+        if let Some(&idx) = state_to_pal.get(&state) {
+            return Some(idx);
+        }
+        let name = host.block_state_string(state)?;
+        let idx = if let Some(&idx) = name_to_pal.get(&name) {
             idx
         } else {
-            let Some(name) = host.block_state_string(state) else {
-                continue;
-            };
-            let idx = if let Some(&idx) = name_to_pal.get(&name) {
-                idx
-            } else {
-                let Ok(idx) = u16::try_from(palette.len()) else {
-                    continue;
-                };
-                palette.push(name.clone());
-                name_to_pal.insert(name, idx);
-                idx
-            };
-            state_to_pal.insert(state, idx);
+            let idx = u16::try_from(palette.len()).ok()?;
+            palette.push(name.clone());
+            name_to_pal.insert(name, idx);
             idx
         };
-        cells.push((pos[0], pos[2], pos[1], pal_idx));
+        state_to_pal.insert(state, idx);
+        Some(idx)
+    };
+
+    let survival_meta = entry.survival_charged
+        && entry.expected_placed.len() == entry.previous_blocks.len()
+        && entry.pos_cost_refs.len() == entry.previous_blocks.len();
+
+    struct Cell {
+        x: i32,
+        z: i32,
+        y: i32,
+        old_idx: usize,
+        prev_pal: u16,
+        exp_pal: u16,
+    }
+    let mut cells: Vec<Cell> = Vec::with_capacity(entry.previous_blocks.len());
+    for (old_idx, &(pos, state)) in entry.previous_blocks.iter().enumerate() {
+        let Some(prev_pal) = intern_state(state) else {
+            continue;
+        };
+        let exp_pal = if survival_meta {
+            let Some(ep) = intern_state(entry.expected_placed[old_idx]) else {
+                continue;
+            };
+            ep
+        } else {
+            0
+        };
+        cells.push(Cell {
+            x: pos[0],
+            z: pos[2],
+            y: pos[1],
+            old_idx,
+            prev_pal,
+            exp_pal,
+        });
     }
 
     if cells.is_empty() {
         return None;
     }
 
-    // Sort by (x, z, y) so vertical runs collapse cleanly into compact RLE segments.
-    cells.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+    // Sort by (x, z, y) so vertical runs collapse cleanly into compact RLE segments while
+    // maintaining exact 1:1 alignment across previous_blocks, expected_placed, and pos_cost_refs.
+    cells.sort_unstable_by(|a, b| a.x.cmp(&b.x).then_with(|| a.z.cmp(&b.z)).then_with(|| a.y.cmp(&b.y)));
 
     let mut runs: Vec<(i32, i32, i32, u16, u16)> = Vec::with_capacity(cells.len() / 2 + 1);
     let mut i = 0;
     while i < cells.len() {
-        let (x, z, y0, pal_idx) = cells[i];
+        let x = cells[i].x;
+        let z = cells[i].z;
+        let y0 = cells[i].y;
+        let pal_idx = cells[i].prev_pal;
         let mut len: u16 = 1;
         while i + usize::from(len) < cells.len() && len < u16::MAX {
-            let (nx, nz, ny, np) = cells[i + usize::from(len)];
-            if nx == x && nz == z && np == pal_idx && ny == y0.saturating_add(i32::from(len)) {
+            let c = &cells[i + usize::from(len)];
+            if c.x == x && c.z == z && c.prev_pal == pal_idx && c.y == y0.saturating_add(i32::from(len)) {
                 len += 1;
             } else {
                 break;
@@ -1707,7 +2784,7 @@ fn encode_single_entry(host: &dyn ServerHost, entry: &UndoEntry) -> Option<Vec<u
     let pal_len = u32::try_from(palette.len()).ok()?;
     let run_len = u32::try_from(runs.len()).ok()?;
 
-    let mut out = Vec::with_capacity(2 + dim_bytes.len() + 4 + palette.len() * 24 + runs.len() * 16);
+    let mut out = Vec::with_capacity(2 + dim_bytes.len() + 4 + palette.len() * 24 + runs.len() * 16 + 16);
     out.extend_from_slice(&dim_len.to_le_bytes());
     out.extend_from_slice(dim_bytes);
     out.extend_from_slice(&pal_len.to_le_bytes());
@@ -1725,6 +2802,88 @@ fn encode_single_entry(host: &dyn ServerHost, entry: &UndoEntry) -> Option<Vec<u
         out.extend_from_slice(&len.to_le_bytes());
         out.extend_from_slice(&pal_idx.to_le_bytes());
     }
+
+    out.push(u8::from(survival_meta));
+    out.extend_from_slice(&entry.created_epoch_secs.to_le_bytes());
+
+    if survival_meta {
+        let mut exp_rle: Vec<(u16, u16)> = Vec::new();
+        let mut idx = 0;
+        while idx < cells.len() {
+            let ep = cells[idx].exp_pal;
+            let mut rlen = 1u16;
+            while idx + usize::from(rlen) < cells.len()
+                && rlen < u16::MAX
+                && cells[idx + usize::from(rlen)].exp_pal == ep
+            {
+                rlen += 1;
+            }
+            exp_rle.push((rlen, ep));
+            idx += usize::from(rlen);
+        }
+        out.extend_from_slice(&(exp_rle.len() as u32).to_le_bytes());
+        for (rlen, ep) in exp_rle {
+            out.extend_from_slice(&rlen.to_le_bytes());
+            out.extend_from_slice(&ep.to_le_bytes());
+        }
+
+        let item_pal_len = u16::try_from(entry.pos_cost_items.len()).ok()?;
+        out.extend_from_slice(&item_pal_len.to_le_bytes());
+        for item_name in &entry.pos_cost_items {
+            let nb = item_name.as_bytes();
+            let nl = u16::try_from(nb.len()).ok()?;
+            out.extend_from_slice(&nl.to_le_bytes());
+            out.extend_from_slice(nb);
+        }
+
+        let mut cost_rle: Vec<(u16, u16, u8)> = Vec::new();
+        let mut cidx = 0;
+        while cidx < cells.len() {
+            let cr = entry.pos_cost_refs[cells[cidx].old_idx];
+            let mut rlen = 1u16;
+            while cidx + usize::from(rlen) < cells.len()
+                && rlen < u16::MAX
+                && entry.pos_cost_refs[cells[cidx + usize::from(rlen)].old_idx] == cr
+            {
+                rlen += 1;
+            }
+            cost_rle.push((rlen, cr.0, cr.1));
+            cidx += usize::from(rlen);
+        }
+        out.extend_from_slice(&(cost_rle.len() as u32).to_le_bytes());
+        for (rlen, item_idx, cnt) in cost_rle {
+            out.extend_from_slice(&rlen.to_le_bytes());
+            out.extend_from_slice(&item_idx.to_le_bytes());
+            out.push(cnt);
+        }
+
+        let mapped_extras: Vec<(u32, u16, u8)> = if entry.extra_cost_refs.is_empty() {
+            Vec::new()
+        } else {
+            let old_to_new: HashMap<usize, usize> = cells
+                .iter()
+                .enumerate()
+                .map(|(new_i, c)| (c.old_idx, new_i))
+                .collect();
+            entry
+                .extra_cost_refs
+                .iter()
+                .filter_map(|&(old_i, item_idx, cnt)| {
+                    old_to_new
+                        .get(&old_i)
+                        .and_then(|&new_i| u32::try_from(new_i).ok())
+                        .map(|ni| (ni, item_idx, cnt))
+                })
+                .collect()
+        };
+        out.extend_from_slice(&(mapped_extras.len() as u32).to_le_bytes());
+        for (new_i, item_idx, cnt) in mapped_extras {
+            out.extend_from_slice(&new_i.to_le_bytes());
+            out.extend_from_slice(&item_idx.to_le_bytes());
+            out.push(cnt);
+        }
+    }
+
     Some(out)
 }
 
@@ -1751,9 +2910,14 @@ fn encode_history_stack(host: &dyn ServerHost, entries: &[UndoEntry]) -> Vec<u8>
 }
 
 fn decode_history_stack(host: &dyn ServerHost, bytes: &[u8]) -> Option<Vec<UndoEntry>> {
-    if bytes.len() < 5 || &bytes[0..4] != HISTORY_MAGIC {
+    if bytes.len() < 5 {
         return None;
     }
+    let is_v2 = match &bytes[0..4] {
+        m if m == HISTORY_MAGIC => true,
+        m if m == HISTORY_MAGIC_V1 => false,
+        _ => return None,
+    };
     let count = (bytes[4] as usize).min(MAX_UNDO_HISTORY_PER_PLAYER);
     let mut cur = 5usize;
 
@@ -1763,6 +2927,7 @@ fn decode_history_stack(host: &dyn ServerHost, bytes: &[u8]) -> Option<Vec<UndoE
         *cur = end;
         Some(slice)
     };
+    let take_u8 = |cur: &mut usize| -> Option<u8> { Some(take(cur, 1)?[0]) };
     let take_u16 = |cur: &mut usize| -> Option<u16> {
         let s = take(cur, 2)?;
         Some(u16::from_le_bytes([s[0], s[1]]))
@@ -1770,6 +2935,10 @@ fn decode_history_stack(host: &dyn ServerHost, bytes: &[u8]) -> Option<Vec<UndoE
     let take_u32 = |cur: &mut usize| -> Option<u32> {
         let s = take(cur, 4)?;
         Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    };
+    let take_u64 = |cur: &mut usize| -> Option<u64> {
+        let s = take(cur, 8)?;
+        Some(u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]))
     };
     let take_i32 = |cur: &mut usize| -> Option<i32> {
         let s = take(cur, 4)?;
@@ -1795,6 +2964,7 @@ fn decode_history_stack(host: &dyn ServerHost, bytes: &[u8]) -> Option<Vec<UndoE
             return None;
         }
         let mut previous_blocks = Vec::with_capacity(run_len.min(65_536));
+        let mut all_prev_resolved = true;
         for _ in 0..run_len {
             let x = take_i32(&mut cur)?;
             let y0 = take_i32(&mut cur)?;
@@ -1808,13 +2978,103 @@ fn decode_history_stack(host: &dyn ServerHost, bytes: &[u8]) -> Option<Vec<UndoE
                 for dy in 0..i32::from(len) {
                     previous_blocks.push(([x, y0 + dy, z], state));
                 }
+            } else {
+                all_prev_resolved = false;
             }
         }
+
+        let mut survival_charged = false;
+        let mut expected_placed = Vec::new();
+        let mut pos_cost_items = Vec::new();
+        let mut pos_cost_refs = Vec::new();
+        let mut extra_cost_refs = Vec::new();
+        let mut created_epoch_secs = 0u64;
+
+        if is_v2 {
+            let flag = take_u8(&mut cur)?;
+            created_epoch_secs = take_u64(&mut cur)?;
+            if flag != 0 {
+                let exp_rle_len = take_u32(&mut cur)? as usize;
+                if exp_rle_len > MAX_DECODE_CELLS_PER_ENTRY {
+                    return None;
+                }
+                let mut exp_ok = all_prev_resolved;
+                for _ in 0..exp_rle_len {
+                    let rlen = take_u16(&mut cur)?;
+                    let ep = usize::from(take_u16(&mut cur)?);
+                    if expected_placed.len().saturating_add(usize::from(rlen)) > MAX_DECODE_CELLS_PER_ENTRY {
+                        return None;
+                    }
+                    if let Some(Some(st)) = palette.get(ep).copied() {
+                        for _ in 0..rlen {
+                            expected_placed.push(st);
+                        }
+                    } else {
+                        exp_ok = false;
+                    }
+                }
+
+                let item_pal_len = usize::from(take_u16(&mut cur)?);
+                pos_cost_items.reserve(item_pal_len.min(4096));
+                for _ in 0..item_pal_len {
+                    let nl = usize::from(take_u16(&mut cur)?);
+                    let name = std::str::from_utf8(take(&mut cur, nl)?).ok()?;
+                    pos_cost_items.push(name.to_owned());
+                }
+
+                let cost_rle_len = take_u32(&mut cur)? as usize;
+                if cost_rle_len > MAX_DECODE_CELLS_PER_ENTRY {
+                    return None;
+                }
+                for _ in 0..cost_rle_len {
+                    let rlen = take_u16(&mut cur)?;
+                    let item_idx = take_u16(&mut cur)?;
+                    let cnt = take_u8(&mut cur)?;
+                    if pos_cost_refs.len().saturating_add(usize::from(rlen)) > MAX_DECODE_CELLS_PER_ENTRY {
+                        return None;
+                    }
+                    for _ in 0..rlen {
+                        pos_cost_refs.push((item_idx, cnt));
+                    }
+                }
+
+                let extra_len = take_u32(&mut cur)? as usize;
+                if extra_len > MAX_DECODE_CELLS_PER_ENTRY {
+                    return None;
+                }
+                extra_cost_refs.reserve(extra_len.min(1024));
+                for _ in 0..extra_len {
+                    let ci = take_u32(&mut cur)? as usize;
+                    let item_idx = take_u16(&mut cur)?;
+                    let cnt = take_u8(&mut cur)?;
+                    extra_cost_refs.push((ci, item_idx, cnt));
+                }
+
+                if exp_ok
+                    && expected_placed.len() == previous_blocks.len()
+                    && pos_cost_refs.len() == previous_blocks.len()
+                {
+                    survival_charged = true;
+                } else {
+                    expected_placed.clear();
+                    pos_cost_items.clear();
+                    pos_cost_refs.clear();
+                    extra_cost_refs.clear();
+                }
+            }
+        }
+
         if !previous_blocks.is_empty() {
             out.push(UndoEntry {
                 dimension: dim,
                 previous_blocks,
                 spawned_entities: Vec::new(),
+                survival_charged,
+                expected_placed,
+                pos_cost_items,
+                pos_cost_refs,
+                extra_cost_refs,
+                created_epoch_secs,
             });
         }
     }
@@ -1926,13 +3186,42 @@ pub fn execute_build(
     req: BuildRequest,
 ) -> BuildResponse {
     let lang = player_lang(player);
-    if let Some(p) = player
-        && !player_has_build_permission(host, p)
-    {
-        return deny_permission_response(lang);
-    }
+    let cfg = load_server_config(host);
+    let mode = match evaluate_build_access(host, player, &cfg, lang, false, false) {
+        Ok(m) => m,
+        Err(deny) => return deny,
+    };
 
     let mut req = sanitize_build_request(req);
+    if mode == BuildAccessMode::SurvivalFairPlay {
+        req.spawn_npcs = false;
+        req.blend_radius = 0;
+        if req.width > cfg.max_survival_width
+            || req.depth > cfg.max_survival_depth
+            || req.height > cfg.max_survival_height
+        {
+            return deny_msg(match lang {
+                UiLang::En => format!(
+                    "Size {}x{}x{} exceeds server Survival limit ({}x{}x{}).",
+                    req.width,
+                    req.depth,
+                    req.height,
+                    cfg.max_survival_width,
+                    cfg.max_survival_depth,
+                    cfg.max_survival_height
+                ),
+                UiLang::Ru => format!(
+                    "Размер {}x{}x{} превышает лимит сервера для выживания ({}x{}x{}).",
+                    req.width,
+                    req.depth,
+                    req.height,
+                    cfg.max_survival_width,
+                    cfg.max_survival_depth,
+                    cfg.max_survival_height
+                ),
+            });
+        }
+    }
     if host.level(&req.dimension).is_none() {
         return BuildResponse {
             ok: false,
@@ -1969,12 +3258,24 @@ pub fn execute_build(
         terrain_offsets.as_deref(),
         water_depths.as_deref(),
     );
-    apply_outer_halo_blend(host, &req, &mut bp);
+    if mode == BuildAccessMode::CreativeFree {
+        apply_outer_halo_blend(host, &req, &mut bp);
+    }
     remember_player_style(player, req.style, &req.palette);
     with_last_requests(|map| {
         map.insert(player.map_or(0, PlayerRef::uuid), req.clone());
     });
-    place_blueprint_with_history(host, player, &req.dimension, req.seed, req.air_only, &mut bp, lang, None)
+    place_blueprint_with_history(
+        host,
+        player,
+        &req.dimension,
+        req.seed,
+        req.air_only,
+        &mut bp,
+        lang,
+        None,
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1987,22 +3288,67 @@ fn place_blueprint_with_history(
     bp: &mut GeneratedBlueprint,
     lang: UiLang,
     custom_label: Option<String>,
+    is_road: bool,
 ) -> BuildResponse {
+    let cfg = load_server_config(host);
+    let mode = match evaluate_build_access(host, player, &cfg, lang, is_road, false) {
+        Ok(m) => m,
+        Err(deny) => return deny,
+    };
+    let survival_mode = mode == BuildAccessMode::SurvivalFairPlay;
     let owner_key = player.map_or(0, PlayerRef::uuid);
     ensure_history_loaded(host, owner_key);
-    let undo_snapshot = prepare_undo_and_filter_blueprint(host, dimension, bp, air_only);
-    let post_containers = collect_post_build_containers(bp, seed as u64, lang);
+
+    let (undo_snapshot, survival_req_items, needs_water_bucket) = if survival_mode {
+        let Some(p) = player else {
+            return deny_permission_response(lang);
+        };
+        if let Err(deny) = sanitize_and_filter_survival_blueprint(
+            host,
+            p,
+            dimension,
+            bp,
+            air_only,
+            &cfg,
+            is_road,
+            lang,
+        ) {
+            return deny;
+        }
+        match build_survival_undo_entry(host, dimension, bp, true) {
+            Some((entry, items, water)) => (Some(entry), items, water),
+            None => {
+                return deny_msg(tr(
+                    lang,
+                    "No modifiable blocks remain inside the selected Survival area.",
+                    "В выбранной области нет доступных для изменения блоков (защита/совпадение).",
+                ));
+            }
+        }
+    } else {
+        (
+            prepare_undo_and_filter_blueprint(host, dimension, bp, air_only),
+            Vec::new(),
+            false,
+        )
+    };
+
+    let post_containers = if survival_mode && cfg.forbid_survival_ores_and_loot {
+        Vec::new()
+    } else {
+        collect_post_build_containers(bp, seed as u64, lang)
+    };
     let post_living = bp.living.clone();
     let post_origin = bp.origin;
 
-    if air_only && bp.blocks.is_empty() {
+    if (air_only || survival_mode) && bp.blocks.is_empty() {
         return BuildResponse {
             ok: false,
             blocks_changed: 0,
             message: tr(
                 lang,
-                "No air blocks available inside target area (Air Only).",
-                "В выбранной области нет воздушных блоков (режим «Только воздух»).",
+                "No air or modifiable blocks available inside target area.",
+                "В выбранной области нет доступных блоков для размещения.",
             )
             .to_owned(),
         };
@@ -2034,13 +3380,19 @@ fn place_blueprint_with_history(
         };
     }
 
-    if let Some(snapshot) = undo_snapshot {
-        with_undo_map(|map| push_history_entry(map, owner_key, snapshot));
+    let charged_total: u32 = survival_req_items.iter().map(|(_, c)| *c).sum();
+    if survival_mode && let Some(p) = player {
+        if let Err(deny) = consume_survival_items(
+            host,
+            p,
+            &survival_req_items,
+            needs_water_bucket,
+            cfg.allow_survival_ender_chest,
+            lang,
+        ) {
+            return deny;
+        }
     }
-    with_redo_map(|map| {
-        map.remove(&owner_key);
-    });
-    persist_owner_history(host, owner_key);
 
     if total_runs <= MAX_RUNS_PER_BATCH {
         let mut changed = 0u64;
@@ -2053,6 +3405,9 @@ fn place_blueprint_with_history(
             match host.edit_blocks(dimension, &edit1) {
                 Ok(c) => changed += c,
                 Err(err) => {
+                    if survival_mode && let Some(p) = player {
+                        give_survival_items(host, p, &survival_req_items);
+                    }
                     return BuildResponse {
                         ok: false,
                         blocks_changed: 0,
@@ -2084,6 +3439,12 @@ fn place_blueprint_with_history(
                 }
             }
         }
+        if let Some(snapshot) = undo_snapshot {
+            with_undo_map(|map| push_history_entry(map, owner_key, snapshot));
+        }
+        with_redo_map(|map| {
+            map.remove(&owner_key);
+        });
         apply_post_build_containers(host, dimension, &post_containers);
         let spawned = apply_post_build_extras(host, dimension, post_origin, &post_living, lang);
         if !spawned.is_empty() {
@@ -2093,19 +3454,28 @@ fn place_blueprint_with_history(
                 }
             });
         }
+        persist_owner_history(host, owner_key);
         let undo_count = undo_depth(owner_key);
+        let cost_tag = if survival_mode {
+            match lang {
+                UiLang::En => format!(" | used {charged_total} items"),
+                UiLang::Ru => format!(" | списано {charged_total} предм."),
+            }
+        } else {
+            String::new()
+        };
         BuildResponse {
             ok: true,
             blocks_changed: changed.min(i32::MAX as u64) as i32,
             message: if let Some(lbl) = custom_label {
                 match lang {
-                    UiLang::En => format!("{lbl} ({changed} blocks) [undo: {undo_count}/{MAX_UNDO_HISTORY_PER_PLAYER} | redo: 0/{MAX_UNDO_HISTORY_PER_PLAYER}]."),
-                    UiLang::Ru => format!("{lbl} ({changed} бл.) [отмен: {undo_count}/{MAX_UNDO_HISTORY_PER_PLAYER} | возврат: 0/{MAX_UNDO_HISTORY_PER_PLAYER}]."),
+                    UiLang::En => format!("{lbl} ({changed} blocks{cost_tag}) [undo: {undo_count}/{MAX_UNDO_HISTORY_PER_PLAYER} | redo: 0/{MAX_UNDO_HISTORY_PER_PLAYER}]."),
+                    UiLang::Ru => format!("{lbl} ({changed} бл.{cost_tag}) [отмен: {undo_count}/{MAX_UNDO_HISTORY_PER_PLAYER} | возврат: 0/{MAX_UNDO_HISTORY_PER_PLAYER}]."),
                 }
             } else {
                 match lang {
                     UiLang::En => format!(
-                        "Ready: {} ({}) {}x{}x{} (seed {}, blocks changed: {}) [undo: {}/{} | redo: 0/{}].",
+                        "Ready: {} ({}) {}x{}x{} (seed {}, blocks changed: {}{cost_tag}) [undo: {}/{} | redo: 0/{}].",
                         bp.spec.category.label(UiLang::En),
                         bp.spec.style.label(UiLang::En),
                         bp.width,
@@ -2118,7 +3488,7 @@ fn place_blueprint_with_history(
                         MAX_UNDO_HISTORY_PER_PLAYER
                     ),
                     UiLang::Ru => format!(
-                        "Готово: {} ({}) {}x{}x{} (сид {}, изменено блоков: {}) [отмен: {}/{} | возврат: 0/{}].",
+                        "Готово: {} ({}) {}x{}x{} (сид {}, изменено блоков: {}{cost_tag}) [отмен: {}/{} | возврат: 0/{}].",
                         bp.spec.category.label_ru(),
                         bp.spec.style.label_ru(),
                         bp.width,
@@ -2134,6 +3504,13 @@ fn place_blueprint_with_history(
             },
         }
     } else {
+        if let Some(snapshot) = undo_snapshot {
+            with_undo_map(|map| push_history_entry(map, owner_key, snapshot));
+        }
+        with_redo_map(|map| {
+            map.remove(&owner_key);
+        });
+        persist_owner_history(host, owner_key);
         let undo_count = undo_depth(owner_key);
         let mut chunks: VecDeque<Vec<BlockRun>> = phase1_runs
             .chunks(MAX_RUNS_PER_BATCH)
@@ -2426,6 +3803,21 @@ pub fn process_scheduled_task(host: &mut dyn ServerHost, event: &mut ScheduledTa
     }
 }
 
+fn entry_bounds(blocks: &[([i32; 3], BlockState)]) -> Option<([i32; 3], [i32; 3])> {
+    let first = blocks.first()?.0;
+    let mut min = first;
+    let mut max = first;
+    for &(pos, _) in blocks.iter().skip(1) {
+        min[0] = min[0].min(pos[0]);
+        min[1] = min[1].min(pos[1]);
+        min[2] = min[2].min(pos[2]);
+        max[0] = max[0].max(pos[0]);
+        max[1] = max[1].max(pos[1]);
+        max[2] = max[2].max(pos[2]);
+    }
+    Some((min, [max[0] + 1, max[1] + 1, max[2] + 1]))
+}
+
 fn execute_history_step(
     host: &mut dyn ServerHost,
     player: Option<PlayerRef>,
@@ -2433,11 +3825,12 @@ fn execute_history_step(
     is_redo: bool,
 ) -> BuildResponse {
     let lang = player_lang(player);
-    if let Some(p) = player
-        && !player_has_build_permission(host, p)
-    {
-        return deny_permission_response(lang);
-    }
+    let cfg = load_server_config(host);
+    let mode = match evaluate_build_access(host, player, &cfg, lang, false, true) {
+        Ok(m) => m,
+        Err(deny) => return deny,
+    };
+    let survival_mode = mode == BuildAccessMode::SurvivalFairPlay;
 
     let owner_key = player.map_or(0, PlayerRef::uuid);
     ensure_history_loaded(host, owner_key);
@@ -2468,21 +3861,353 @@ fn execute_history_step(
         };
     };
 
-    let target_dim = if entry.dimension.is_empty() {
-        dimension
-    } else {
-        &entry.dimension
+    let push_back_entry = |entry: UndoEntry| {
+        if is_redo {
+            with_redo_map(|map| push_history_entry(map, owner_key, entry));
+        } else {
+            with_undo_map(|map| push_history_entry(map, owner_key, entry));
+        }
     };
 
-    let inverse = capture_positions_snapshot(host, target_dim, &entry.previous_blocks);
-    let total_changed = match apply_state_snapshot(host, target_dim, &entry.previous_blocks) {
+    let target_dim = if entry.dimension.is_empty() {
+        dimension.to_owned()
+    } else {
+        entry.dimension.clone()
+    };
+
+    if survival_mode {
+        let Some(p) = player else {
+            push_back_entry(entry);
+            return deny_permission_response(lang);
+        };
+        if !entry.survival_charged {
+            push_back_entry(entry);
+            return deny_msg(tr(
+                lang,
+                "Cannot undo or redo a Creative build while in Survival mode.",
+                "В режиме выживания нельзя отменять/возвращать постройку из креатива.",
+            ));
+        }
+        if let Some((min, max_excl)) = entry_bounds(&entry.previous_blocks)
+            && let Err(deny) = check_survival_area_permissions(host, p, min, max_excl, &cfg, lang)
+        {
+            push_back_entry(entry);
+            return deny;
+        }
+        if !is_redo
+            && cfg.max_survival_undo_seconds > 0
+            && now_epoch_secs().saturating_sub(entry.created_epoch_secs) > cfg.max_survival_undo_seconds
+        {
+            push_back_entry(entry);
+            return deny_msg(match lang {
+                UiLang::En => format!(
+                    "Survival Undo window expired (limit: {}s).",
+                    cfg.max_survival_undo_seconds
+                ),
+                UiLang::Ru => format!(
+                    "Время для отмены постройки в выживании истекло (лимит: {} сек.).",
+                    cfg.max_survival_undo_seconds
+                ),
+            });
+        }
+
+        let Some(level) = host.level(&target_dim) else {
+            push_back_entry(entry);
+            return deny_msg(tr(
+                lang,
+                "Target dimension is not loaded.",
+                "Целевое измерение не загружено.",
+            ));
+        };
+
+        if !is_redo {
+            // ANTI-DUPE SURVIVAL UNDO:
+            // Only restore & refund blocks whose current world state STILL matches what the mod placed!
+            let mut matched_indices = Vec::new();
+            let mut intact_positions: HashSet<[i32; 3]> = HashSet::new();
+            let mut expected_pos_state: HashMap<[i32; 3], BlockState> =
+                HashMap::with_capacity(entry.previous_blocks.len());
+            for i in 0..entry.previous_blocks.len() {
+                let pos = entry.previous_blocks[i].0;
+                let exp = entry.expected_placed[i];
+                expected_pos_state.insert(pos, exp);
+                let Some(cur) = level.block_state(host, pos) else {
+                    continue;
+                };
+                if cur != exp {
+                    continue;
+                }
+                if is_container_block_state(host, cur)
+                    && has_non_empty_container_items(host, &target_dim, pos)
+                {
+                    continue;
+                }
+                intact_positions.insert(pos);
+                matched_indices.push((i, cur));
+            }
+
+            if matched_indices.is_empty() {
+                persist_owner_history(host, owner_key);
+                return deny_msg(tr(
+                    lang,
+                    "No untouched blocks remain to undo (mined/modified blocks are not refunded).",
+                    "Не осталось нетронутых блоков постройки для отката (добытые блоки не возвращаются).",
+                ));
+            }
+
+            let mut to_restore = Vec::with_capacity(matched_indices.len());
+            let mut inv_placed_to_restore = Vec::with_capacity(matched_indices.len());
+            let mut inv_expected_old = Vec::with_capacity(matched_indices.len());
+            let mut inv_cost_refs = Vec::with_capacity(matched_indices.len());
+            let mut old_to_inv: HashMap<usize, usize> = HashMap::with_capacity(matched_indices.len());
+            let mut refund_map: HashMap<String, u32> = HashMap::new();
+
+            for &(old_i, cur_state) in &matched_indices {
+                let (pos, old_world_state) = entry.previous_blocks[old_i];
+                let new_idx = to_restore.len();
+                old_to_inv.insert(old_i, new_idx);
+                to_restore.push((pos, old_world_state));
+                inv_placed_to_restore.push((pos, cur_state));
+                inv_expected_old.push(old_world_state);
+                let cref = entry.pos_cost_refs[old_i];
+                inv_cost_refs.push(cref);
+
+                if cref.1 > 0
+                    && let Some(item_id) = entry.pos_cost_items.get(usize::from(cref.0))
+                {
+                    // Guard against duping 2-block doors/beds if one half was broken!
+                    let block_name = host
+                        .block_state_string(cur_state)
+                        .unwrap_or_default();
+                    let base_name = block_name.split('[').next().unwrap_or("");
+                    let partner_ok = if base_name.ends_with("_door") {
+                        let up = [pos[0], pos[1] + 1, pos[2]];
+                        let dn = [pos[0], pos[1] - 1, pos[2]];
+                        let up_exp = expected_pos_state
+                            .get(&up)
+                            .and_then(|s| host_block_id(host, s.block()))
+                            .is_some_and(|b| b.ends_with("_door"));
+                        let dn_exp = expected_pos_state
+                            .get(&dn)
+                            .and_then(|s| host_block_id(host, s.block()))
+                            .is_some_and(|b| b.ends_with("_door"));
+                        (!up_exp || intact_positions.contains(&up))
+                            && (!dn_exp || intact_positions.contains(&dn))
+                    } else if base_name.ends_with("_bed") {
+                        [
+                            [pos[0] + 1, pos[1], pos[2]],
+                            [pos[0] - 1, pos[1], pos[2]],
+                            [pos[0], pos[1], pos[2] + 1],
+                            [pos[0], pos[1], pos[2] - 1],
+                        ]
+                        .iter()
+                        .all(|np| {
+                            let is_bed = expected_pos_state
+                                .get(np)
+                                .and_then(|s| host_block_id(host, s.block()))
+                                .is_some_and(|b| b.ends_with("_bed"));
+                            !is_bed || intact_positions.contains(np)
+                        })
+                    } else {
+                        true
+                    };
+
+                    if partner_ok {
+                        *refund_map.entry(item_id.clone()).or_insert(0) += u32::from(cref.1);
+                    }
+                }
+            }
+
+            let mut inv_extra_refs = Vec::new();
+            for &(old_i, item_idx, cnt) in &entry.extra_cost_refs {
+                if let Some(&new_idx) = old_to_inv.get(&old_i) {
+                    inv_extra_refs.push((new_idx, item_idx, cnt));
+                    if cnt > 0
+                        && let Some(item_id) = entry.pos_cost_items.get(usize::from(item_idx))
+                    {
+                        *refund_map.entry(item_id.clone()).or_insert(0) += u32::from(cnt);
+                    }
+                }
+            }
+
+            let total_changed = match apply_state_snapshot(host, &target_dim, &to_restore) {
+                Ok(c) => c,
+                Err(err) => {
+                    push_back_entry(entry);
+                    return BuildResponse {
+                        ok: false,
+                        blocks_changed: 0,
+                        message: match lang {
+                            UiLang::En => format!("Undo error: {err}"),
+                            UiLang::Ru => format!("Ошибка отката Undo: {err}"),
+                        },
+                    };
+                }
+            };
+
+            let mut refund_vec: Vec<(String, u32)> = refund_map.into_iter().collect();
+            refund_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let refunded_count = give_survival_items(host, p, &refund_vec);
+
+            let inv = UndoEntry {
+                dimension: target_dim,
+                previous_blocks: inv_placed_to_restore,
+                spawned_entities: Vec::new(),
+                survival_charged: true,
+                expected_placed: inv_expected_old,
+                pos_cost_items: entry.pos_cost_items,
+                pos_cost_refs: inv_cost_refs,
+                extra_cost_refs: inv_extra_refs,
+                created_epoch_secs: now_epoch_secs(),
+            };
+            with_redo_map(|map| push_history_entry(map, owner_key, inv));
+            persist_owner_history(host, owner_key);
+            let u = undo_depth(owner_key);
+            let r = redo_depth(owner_key);
+            return BuildResponse {
+                ok: true,
+                blocks_changed: total_changed.min(i32::MAX as u64) as i32,
+                message: match lang {
+                    UiLang::En => format!(
+                        "Undo complete: restored {total_changed} blocks (refunded {refunded_count} items) [undo: {u}/{MAX_UNDO_HISTORY_PER_PLAYER} | redo: {r}/{MAX_UNDO_HISTORY_PER_PLAYER}]."
+                    ),
+                    UiLang::Ru => format!(
+                        "Откат выполнен: восстановлено {total_changed} бл. (возвращено предметов: {refunded_count}) [отмен: {u}/{MAX_UNDO_HISTORY_PER_PLAYER} | возврат: {r}/{MAX_UNDO_HISTORY_PER_PLAYER}]."
+                    ),
+                },
+            };
+        } else {
+            // SURVIVAL REDO: filter safe spots, verify & charge items again before placing!
+            let mut safe_indices = Vec::with_capacity(entry.previous_blocks.len());
+            for i in 0..entry.previous_blocks.len() {
+                let (pos, _target_state) = entry.previous_blocks[i];
+                let Some(cur) = level.block_state(host, pos) else {
+                    continue;
+                };
+                if is_protected_survival_world_block(host, cur) {
+                    continue;
+                }
+                if !cfg.allow_survival_excavation && !is_replaceable_world_block(host, cur) {
+                    continue;
+                }
+                safe_indices.push((i, cur));
+            }
+            if safe_indices.is_empty() {
+                push_back_entry(entry);
+                return deny_msg(tr(
+                    lang,
+                    "No safe blocks available to redo here.",
+                    "Нет доступных для возврата блоков в этой зоне.",
+                ));
+            }
+
+            let mut to_apply = Vec::with_capacity(safe_indices.len());
+            let mut inv_prev = Vec::with_capacity(safe_indices.len());
+            let mut inv_expected = Vec::with_capacity(safe_indices.len());
+            let mut inv_cost_refs = Vec::with_capacity(safe_indices.len());
+            let mut old_to_inv: HashMap<usize, usize> = HashMap::with_capacity(safe_indices.len());
+            let mut cost_map: HashMap<String, u32> = HashMap::new();
+            let mut needs_water = false;
+
+            for &(old_i, cur_world) in &safe_indices {
+                let (pos, redo_state) = entry.previous_blocks[old_i];
+                if matches!(
+                    host_block_id(host, redo_state.block()).as_deref(),
+                    Some("minecraft:water" | "minecraft:water_cauldron")
+                ) {
+                    needs_water = true;
+                }
+                let new_i = to_apply.len();
+                old_to_inv.insert(old_i, new_i);
+                to_apply.push((pos, redo_state));
+                inv_prev.push((pos, cur_world));
+                inv_expected.push(redo_state);
+                let cref = entry.pos_cost_refs[old_i];
+                inv_cost_refs.push(cref);
+                if cref.1 > 0
+                    && let Some(item_id) = entry.pos_cost_items.get(usize::from(cref.0))
+                {
+                    *cost_map.entry(item_id.clone()).or_insert(0) += u32::from(cref.1);
+                }
+            }
+            let mut inv_extra_refs = Vec::new();
+            for &(old_i, item_idx, cnt) in &entry.extra_cost_refs {
+                if let Some(&new_i) = old_to_inv.get(&old_i) {
+                    inv_extra_refs.push((new_i, item_idx, cnt));
+                    if cnt > 0
+                        && let Some(item_id) = entry.pos_cost_items.get(usize::from(item_idx))
+                    {
+                        *cost_map.entry(item_id.clone()).or_insert(0) += u32::from(cnt);
+                    }
+                }
+            }
+            let mut req_vec: Vec<(String, u32)> = cost_map.into_iter().collect();
+            req_vec.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+            if let Err(deny) = consume_survival_items(
+                host,
+                p,
+                &req_vec,
+                needs_water,
+                cfg.allow_survival_ender_chest,
+                lang,
+            ) {
+                push_back_entry(entry);
+                return deny;
+            }
+
+            let total_changed = match apply_state_snapshot(host, &target_dim, &to_apply) {
+                Ok(c) => c,
+                Err(err) => {
+                    give_survival_items(host, p, &req_vec);
+                    push_back_entry(entry);
+                    return BuildResponse {
+                        ok: false,
+                        blocks_changed: 0,
+                        message: match lang {
+                            UiLang::En => format!("Redo error: {err}"),
+                            UiLang::Ru => format!("Ошибка повтора Redo: {err}"),
+                        },
+                    };
+                }
+            };
+
+            let used_items: u32 = req_vec.iter().map(|(_, c)| *c).sum();
+            let inv = UndoEntry {
+                dimension: target_dim,
+                previous_blocks: inv_prev,
+                spawned_entities: Vec::new(),
+                survival_charged: true,
+                expected_placed: inv_expected,
+                pos_cost_items: entry.pos_cost_items,
+                pos_cost_refs: inv_cost_refs,
+                extra_cost_refs: inv_extra_refs,
+                created_epoch_secs: now_epoch_secs(),
+            };
+            with_undo_map(|map| push_history_entry(map, owner_key, inv));
+            persist_owner_history(host, owner_key);
+            let u = undo_depth(owner_key);
+            let r = redo_depth(owner_key);
+            return BuildResponse {
+                ok: true,
+                blocks_changed: total_changed.min(i32::MAX as u64) as i32,
+                message: match lang {
+                    UiLang::En => format!(
+                        "Redo complete: re-applied {total_changed} blocks (used {used_items} items) [undo: {u}/{MAX_UNDO_HISTORY_PER_PLAYER} | redo: {r}/{MAX_UNDO_HISTORY_PER_PLAYER}]."
+                    ),
+                    UiLang::Ru => format!(
+                        "Повтор выполнен: возвращено {total_changed} бл. (списано {used_items} предм.) [отмен: {u}/{MAX_UNDO_HISTORY_PER_PLAYER} | возврат: {r}/{MAX_UNDO_HISTORY_PER_PLAYER}]."
+                    ),
+                },
+            };
+        }
+    }
+
+    let inverse = capture_positions_snapshot(host, &target_dim, &entry.previous_blocks);
+    let total_changed = match apply_state_snapshot(host, &target_dim, &entry.previous_blocks) {
         Ok(c) => c,
         Err(err) => {
-            if is_redo {
-                with_redo_map(|map| push_history_entry(map, owner_key, entry));
-            } else {
-                with_undo_map(|map| push_history_entry(map, owner_key, entry));
-            }
+            push_back_entry(entry);
             return BuildResponse {
                 ok: false,
                 blocks_changed: 0,
@@ -2557,10 +4282,9 @@ pub fn execute_reroll(
     dimension: &str,
 ) -> BuildResponse {
     let lang = player_lang(player);
-    if let Some(p) = player
-        && !player_has_build_permission(host, p)
-    {
-        return deny_permission_response(lang);
+    let cfg = load_server_config(host);
+    if let Err(deny) = evaluate_build_access(host, player, &cfg, lang, false, false) {
+        return deny;
     }
 
     let owner_key = player.map_or(0, PlayerRef::uuid);
@@ -2605,14 +4329,23 @@ pub fn execute_reroll(
 fn run_network_action(
     cx: &mut dyn IPayloadContext,
     check_build_rate: bool,
+    is_road: bool,
+    is_history: bool,
     op: impl FnOnce(&mut dyn ServerHost, PlayerRef) -> BuildResponse,
 ) -> Result<(), String> {
     let player = cx.player().map_err(|e| format!("{e:?}"))?;
     let resp = {
         let host = cx.server_host().map_err(|e| format!("{e:?}"))?;
         let lang = player_lang(Some(player));
-        let r = match check_network_action_allowed(host, player, lang, check_build_rate) {
-            Ok(()) => op(host, player),
+        let r = match check_network_action_allowed(
+            host,
+            player,
+            lang,
+            check_build_rate,
+            is_road,
+            is_history,
+        ) {
+            Ok(_) => op(host, player),
             Err(deny) => deny,
         };
         let _ = player.tell(host, Text::literal(format!("[Building Generator] {}", r.message)));
@@ -2625,23 +4358,25 @@ fn run_network_action(
 }
 
 pub fn handle_build_payload(req: BuildRequest, cx: &mut dyn IPayloadContext) -> Result<(), String> {
-    run_network_action(cx, true, |host, player| execute_build(host, Some(player), req))
+    run_network_action(cx, true, false, false, |host, player| {
+        execute_build(host, Some(player), req)
+    })
 }
 
 pub fn handle_undo_payload(req: UndoRequest, cx: &mut dyn IPayloadContext) -> Result<(), String> {
-    run_network_action(cx, false, |host, player| {
+    run_network_action(cx, false, false, true, |host, player| {
         execute_undo(host, Some(player), &req.dimension)
     })
 }
 
 pub fn handle_redo_payload(req: RedoRequest, cx: &mut dyn IPayloadContext) -> Result<(), String> {
-    run_network_action(cx, false, |host, player| {
+    run_network_action(cx, false, false, true, |host, player| {
         execute_redo(host, Some(player), &req.dimension)
     })
 }
 
 pub fn handle_reroll_payload(req: RerollRequest, cx: &mut dyn IPayloadContext) -> Result<(), String> {
-    run_network_action(cx, true, |host, player| {
+    run_network_action(cx, true, false, false, |host, player| {
         execute_reroll(host, Some(player), &req.dimension)
     })
 }
@@ -2653,10 +4388,14 @@ pub fn execute_road_connect(
     mut req: RoadConnectRequest,
 ) -> BuildResponse {
     let lang = player_lang(player);
-    if let Some(p) = player
-        && !player_has_build_permission(host, p)
-    {
-        return deny_permission_response(lang);
+    let cfg = load_server_config(host);
+    let mode = match evaluate_build_access(host, player, &cfg, lang, true, false) {
+        Ok(m) => m,
+        Err(deny) => return deny,
+    };
+    if mode == BuildAccessMode::SurvivalFairPlay {
+        req.spawn_npcs = false;
+        req.blend_radius = 0;
     }
     if req.dimension.chars().count() > 128 || req.dimension.trim().is_empty() {
         req.dimension = "minecraft:overworld".into();
@@ -2676,16 +4415,23 @@ pub fn execute_road_connect(
     req.blend_radius = req.blend_radius.min(10);
     let span_x = (req.end_x - req.start_x).abs();
     let span_z = (req.end_z - req.start_z).abs();
-    if span_x > 160 || span_z > 160 {
+    let max_span = if mode == BuildAccessMode::SurvivalFairPlay {
+        cfg.max_survival_road_span
+    } else {
+        160
+    };
+    if span_x > max_span || span_z > max_span {
         return BuildResponse {
             ok: false,
             blocks_changed: 0,
-            message: tr(
-                lang,
-                "Road span exceeds 160 blocks; pick closer endpoints.",
-                "Длина дороги превышает 160 блоков; выберите точки ближе.",
-            )
-            .to_owned(),
+            message: match lang {
+                UiLang::En => format!(
+                    "Road span exceeds {max_span} blocks; pick closer endpoints."
+                ),
+                UiLang::Ru => format!(
+                    "Длина дороги превышает {max_span} блоков; выберите точки ближе."
+                ),
+            },
         };
     }
 
@@ -2762,6 +4508,7 @@ pub fn execute_road_connect(
         &mut bp,
         lang,
         Some(label),
+        true,
     )
 }
 
@@ -2769,7 +4516,7 @@ pub fn handle_road_payload(
     req: RoadConnectRequest,
     cx: &mut dyn IPayloadContext,
 ) -> Result<(), String> {
-    run_network_action(cx, true, |host, player| {
+    run_network_action(cx, true, true, false, |host, player| {
         execute_road_connect(host, Some(player), req)
     })
 }
@@ -2777,11 +4524,12 @@ pub fn handle_road_payload(
 pub fn handle_lang_payload(req: SetLangRequest, cx: &mut dyn IPayloadContext) -> Result<(), String> {
     let player = cx.player().map_err(|e| format!("{e:?}"))?;
     set_player_lang(Some(player), req.lang);
-    let (u, r) = {
+    let (u, r, cfg_wire) = {
         let host = cx.server_host().map_err(|e| format!("{e:?}"))?;
         let owner_key = player.uuid();
         ensure_history_loaded(host, owner_key);
-        (undo_depth(owner_key), redo_depth(owner_key))
+        let cfg = load_server_config(host);
+        (undo_depth(owner_key), redo_depth(owner_key), cfg.wire_summary())
     };
     if let Some(ch) = channels() {
         let _ = ch.to_client_reply.reply(
@@ -2790,6 +4538,14 @@ pub fn handle_lang_payload(req: SetLangRequest, cx: &mut dyn IPayloadContext) ->
                 ok: true,
                 blocks_changed: 0,
                 message: format!("__HISTORY__:{u}:{r}"),
+            },
+        );
+        let _ = ch.to_client_reply.reply(
+            cx,
+            &BuildResponse {
+                ok: true,
+                blocks_changed: 0,
+                message: cfg_wire,
             },
         );
     }
@@ -3135,29 +4891,27 @@ fn spawn_command_build(
 pub fn register_commands(event: &mut RegisterCommandsEvent<'_>) {
     event.commands.push(Command::new("buildgen"));
     event.commands.push(Command::new("buildgen help"));
-    event.commands.push(Command::op("buildgen undo", 2));
-    event.commands.push(Command::op("buildgen redo", 2));
-    event.commands.push(Command::op("buildgen reroll", 2));
+    event.commands.push(Command::new("buildgen status"));
+    event.commands.push(Command::new("buildgen undo"));
+    event.commands.push(Command::new("buildgen redo"));
+    event.commands.push(Command::new("buildgen reroll"));
     event.commands.push(Command::new("buildgen lang <lang:text>"));
-    event.commands.push(Command::op("buildgen preset <preset:text>", 2));
-    event.commands.push(Command::op("buildgen generate <description:text>", 2));
-    event.commands.push(Command::op(
+    event.commands.push(Command::new("buildgen preset <preset:text>"));
+    event.commands.push(Command::new("buildgen generate <description:text>"));
+    event.commands.push(Command::new(
         "buildgen size <width:integer> <depth:integer> <height:integer> <description:text>",
-        2,
     ));
-    event.commands.push(Command::op("buildgen connect", 2));
-    event.commands.push(Command::op(
+    event.commands.push(Command::new("buildgen connect"));
+    event.commands.push(Command::new(
         "buildgen road <x1:integer> <z1:integer> <x2:integer> <z2:integer>",
-        2,
     ));
-    event.commands.push(Command::op(
+    event.commands.push(Command::new(
         "buildgen road <x1:integer> <z1:integer> <x2:integer> <z2:integer> <width:integer>",
-        2,
     ));
-    event.commands.push(Command::op(
+    event.commands.push(Command::new(
         "buildgen road <x1:integer> <z1:integer> <x2:integer> <z2:integer> <width:integer> <style:text>",
-        2,
     ));
+    event.commands.push(Command::op("buildgen reload", 2));
 }
 
 pub fn tab_complete(event: &mut TabCompleteEvent<'_>) {
@@ -3175,7 +4929,20 @@ pub fn tab_complete(event: &mut TabCompleteEvent<'_>) {
         } else {
             ""
         };
-        for sub in ["help", "undo", "redo", "reroll", "lang", "preset", "generate", "size", "road", "connect"] {
+        for sub in [
+            "help",
+            "status",
+            "undo",
+            "redo",
+            "reroll",
+            "lang",
+            "preset",
+            "generate",
+            "size",
+            "road",
+            "connect",
+            "reload",
+        ] {
             if sub.starts_with(prefix) && !event.suggestions.iter().any(|s| s.text == sub) {
                 event.suggestions.push(mod_api::Suggestion::new(range, sub));
             }
@@ -3251,20 +5018,37 @@ pub fn tab_complete(event: &mut TabCompleteEvent<'_>) {
     }
 }
 
-fn require_command_op(
+fn require_admin_op(
     host: &mut dyn ServerHost,
     event: &RunModCommandEvent<'_>,
     player_opt: Option<PlayerRef>,
     lang: UiLang,
 ) -> bool {
     let ok = event.source.permission().level() >= 2
-        && player_opt.is_none_or(|p| player_has_build_permission(host, p));
+        && player_opt.is_none_or(|p| p.permission_level(host).is_some_and(|l| l >= 2));
     if !ok {
         let _ = host
             .commands()
             .feedback(Text::literal(deny_permission_response(lang).message));
     }
     ok
+}
+
+fn check_command_build_access(
+    host: &mut dyn ServerHost,
+    player_opt: Option<PlayerRef>,
+    lang: UiLang,
+    is_road: bool,
+    is_history: bool,
+) -> bool {
+    let cfg = load_server_config(host);
+    match evaluate_build_access(host, player_opt, &cfg, lang, is_road, is_history) {
+        Ok(_) => true,
+        Err(deny) => {
+            let _ = host.commands().feedback(Text::literal(deny.message));
+            false
+        }
+    }
 }
 
 pub fn handle_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<'_>) -> Flow {
@@ -3303,8 +5087,8 @@ pub fn handle_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<
                 );
             } else {
                 let _ = host.commands().feedback(Text::literal(match lang {
-                    UiLang::En => "Usage: /buildgen preset <name> | generate <description> | reroll | undo | redo | lang <en|ru>",
-                    UiLang::Ru => "Использование: /buildgen preset <имя> | generate <описание> | reroll | undo | redo | lang <en|ru>",
+                    UiLang::En => "Usage: /buildgen status | preset <name> | generate <description> | reroll | undo | redo | lang <en|ru>",
+                    UiLang::Ru => "Использование: /buildgen status | preset <имя> | generate <описание> | reroll | undo | redo | lang <en|ru>",
                 }));
             }
             Flow::Cancel
@@ -3312,14 +5096,79 @@ pub fn handle_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<
         Some("help") => {
             let _ = host.commands().feedback(Text::literal(match lang {
                 UiLang::En => format!(
-                    "Building Generator v{}: F8 or /buildgen | /buildgen lang <en|ru> | /buildgen preset <name> | /buildgen generate <desc> | /buildgen size <w> <d> <h> <desc> | /buildgen road <x1> <z1> <x2> <z2> [width] [style] | /buildgen connect | /buildgen reroll | /buildgen undo | /buildgen redo",
+                    "Building Generator v{}: F8 or /buildgen | /buildgen status | /buildgen lang <en|ru> | /buildgen preset <name> | /buildgen generate <desc> | /buildgen size <w> <d> <h> <desc> | /buildgen road <x1> <z1> <x2> <z2> [width] [style] | /buildgen connect | /buildgen reroll | /buildgen undo | /buildgen redo",
                     crate::model::MOD_VERSION
                 ),
                 UiLang::Ru => format!(
-                    "Building Generator v{}: F8 или /buildgen | /buildgen lang <en|ru> | /buildgen preset <имя> | /buildgen generate <описание> | /buildgen size <w> <d> <h> <описание> | /buildgen road <x1> <z1> <x2> <z2> [шир] [стиль] | /buildgen connect | /buildgen reroll | /buildgen undo | /buildgen redo",
+                    "Building Generator v{}: F8 или /buildgen | /buildgen status | /buildgen lang <en|ru> | /buildgen preset <имя> | /buildgen generate <описание> | /buildgen size <w> <d> <h> <описание> | /buildgen road <x1> <z1> <x2> <z2> [шир] [стиль] | /buildgen connect | /buildgen reroll | /buildgen undo | /buildgen redo",
                     crate::model::MOD_VERSION
                 ),
             }));
+            Flow::Cancel
+        }
+        Some("status") => {
+            let cfg = load_server_config(host);
+            let mode_str = match evaluate_build_access(host, player_opt, &cfg, lang, false, false) {
+                Ok(BuildAccessMode::CreativeFree) => tr(lang, "Creative (Free)", "Креатив (бесплатно)"),
+                Ok(BuildAccessMode::SurvivalFairPlay) => tr(
+                    lang,
+                    "Survival Fair-Play (Consumes Inventory + Ender Chest)",
+                    "Выживание (Честная игра: ресурсы из инвентаря и Эндер-сундука)",
+                ),
+                Err(_) => tr(lang, "Disabled / Adventure / Spectator", "Отключено / Приключение / Наблюдатель"),
+            };
+            let msg = match lang {
+                UiLang::En => format!(
+                    "Mode: {mode_str} | Survival Limits: max {}x{}x{}, {} blocks, reach {}m, EnderChest: {}, Undo: {}s",
+                    cfg.max_survival_width,
+                    cfg.max_survival_depth,
+                    cfg.max_survival_height,
+                    cfg.max_survival_blocks,
+                    cfg.max_survival_reach,
+                    if cfg.allow_survival_ender_chest { "ON" } else { "OFF" },
+                    cfg.max_survival_undo_seconds,
+                ),
+                UiLang::Ru => format!(
+                    "Режим: {mode_str} | Лимиты выживания: макс. {}x{}x{}, {} бл., дистанция {}м, Эндер-сундук: {}, Undo: {}с",
+                    cfg.max_survival_width,
+                    cfg.max_survival_depth,
+                    cfg.max_survival_height,
+                    cfg.max_survival_blocks,
+                    cfg.max_survival_reach,
+                    if cfg.allow_survival_ender_chest { "ВКЛ" } else { "ВЫКЛ" },
+                    cfg.max_survival_undo_seconds,
+                ),
+            };
+            let _ = host.commands().feedback(Text::literal(msg));
+            Flow::Cancel
+        }
+        Some("reload") => {
+            if require_admin_op(host, event, player_opt, lang) {
+                let cfg = load_server_config(host);
+                let msg = match lang {
+                    UiLang::En => format!(
+                        "Reloaded building_generator.toml (survival={}, max={}x{}x{}, blocks={}, reach={}m, ender_chest={}).",
+                        cfg.allow_survival_builds,
+                        cfg.max_survival_width,
+                        cfg.max_survival_depth,
+                        cfg.max_survival_height,
+                        cfg.max_survival_blocks,
+                        cfg.max_survival_reach,
+                        cfg.allow_survival_ender_chest
+                    ),
+                    UiLang::Ru => format!(
+                        "Конфиг building_generator.toml перезагружен (выживание={}, макс={}x{}x{}, блоков={}, дальность={}м, эндер={}).",
+                        cfg.allow_survival_builds,
+                        cfg.max_survival_width,
+                        cfg.max_survival_depth,
+                        cfg.max_survival_height,
+                        cfg.max_survival_blocks,
+                        cfg.max_survival_reach,
+                        cfg.allow_survival_ender_chest
+                    ),
+                };
+                let _ = host.commands().feedback(Text::literal(msg));
+            }
             Flow::Cancel
         }
         Some("lang") => {
@@ -3337,6 +5186,16 @@ pub fn handle_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<
                 if let Some(player) = player_opt
                     && let Some(ch) = channels()
                 {
+                    let cfg = load_server_config(host);
+                    let _ = ch.to_client_reply.send(
+                        host,
+                        player,
+                        &BuildResponse {
+                            ok: true,
+                            blocks_changed: 0,
+                            message: cfg.wire_summary(),
+                        },
+                    );
                     let _ = ch.to_client_reply.send(
                         host,
                         player,
@@ -3360,7 +5219,7 @@ pub fn handle_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<
             Flow::Cancel
         }
         Some("undo") => {
-            if require_command_op(host, event, player_opt, lang) {
+            if check_command_build_access(host, player_opt, lang, false, true) {
                 let dim = player_opt
                     .and_then(|p| p.dimension(host))
                     .map_or_else(|| "minecraft:overworld".to_owned(), |id| id.to_string());
@@ -3370,7 +5229,7 @@ pub fn handle_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<
             Flow::Cancel
         }
         Some("redo") => {
-            if require_command_op(host, event, player_opt, lang) {
+            if check_command_build_access(host, player_opt, lang, false, true) {
                 let dim = player_opt
                     .and_then(|p| p.dimension(host))
                     .map_or_else(|| "minecraft:overworld".to_owned(), |id| id.to_string());
@@ -3380,7 +5239,7 @@ pub fn handle_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<
             Flow::Cancel
         }
         Some("reroll") => {
-            if require_command_op(host, event, player_opt, lang) {
+            if check_command_build_access(host, player_opt, lang, false, false) {
                 let dim = player_opt
                     .and_then(|p| p.dimension(host))
                     .map_or_else(|| "minecraft:overworld".to_owned(), |id| id.to_string());
@@ -3390,7 +5249,7 @@ pub fn handle_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<
             Flow::Cancel
         }
         Some("preset") => {
-            if !require_command_op(host, event, player_opt, lang) {
+            if !check_command_build_access(host, player_opt, lang, false, false) {
                 return Flow::Cancel;
             }
             let preset_name = event
@@ -3425,7 +5284,7 @@ pub fn handle_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<
             Flow::Cancel
         }
         Some("generate") | Some("size") => {
-            if !require_command_op(host, event, player_opt, lang) {
+            if !check_command_build_access(host, player_opt, lang, false, false) {
                 return Flow::Cancel;
             }
             let mut w = 13u16;
@@ -3469,7 +5328,7 @@ pub fn handle_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<
             Flow::Cancel
         }
         Some("road") => {
-            if !require_command_op(host, event, player_opt, lang) {
+            if !check_command_build_access(host, player_opt, lang, true, false) {
                 return Flow::Cancel;
             }
             let mut x1 = 0i32;
@@ -3537,7 +5396,7 @@ pub fn handle_command(host: &mut dyn ServerHost, event: &mut RunModCommandEvent<
             Flow::Cancel
         }
         Some("connect") => {
-            if !require_command_op(host, event, player_opt, lang) {
+            if !check_command_build_access(host, player_opt, lang, true, false) {
                 return Flow::Cancel;
             }
             let Some(player) = player_opt else {

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use mod_api::client::widgets::{Button, Outcome, TextField, WidgetId, Widgets};
@@ -334,6 +335,7 @@ struct WidgetHandles {
 
     // Dedicated Bill of Materials Modal (`bom_open == true`)
     bom_back_btn: Option<WidgetId>,
+    bom_missing_btn: Option<WidgetId>,
     bom_copy_btn: Option<WidgetId>,
     bom_up_btn: Option<WidgetId>,
     bom_down_btn: Option<WidgetId>,
@@ -508,6 +510,18 @@ struct ClientUiState {
     preset_cat_filter: Option<BuildCategory>,
     bom_open: bool,
     bom_scroll: usize,
+    bom_missing_only: bool,
+    player_is_survival: bool,
+    server_allow_survival: bool,
+    server_allow_undo: bool,
+    server_allow_roads: bool,
+    server_allow_ender_chest: bool,
+    server_surv_max: [u16; 3],
+    server_surv_max_blocks: usize,
+    inv_totals: BTreeMap<String, u32>,
+    survival_bom: Vec<(String, u32)>,
+    survival_needs_water_bucket: bool,
+    survival_cost_bp_fp: u64,
     world_blocks: Vec<String>,
     mat_filter: MatFilter,
     mat_search: String,
@@ -609,6 +623,18 @@ impl Default for ClientUiState {
             preset_cat_filter: None,
             bom_open: false,
             bom_scroll: 0,
+            bom_missing_only: false,
+            player_is_survival: false,
+            server_allow_survival: true,
+            server_allow_undo: true,
+            server_allow_roads: true,
+            server_allow_ender_chest: true,
+            server_surv_max: [48, 48, 32],
+            server_surv_max_blocks: 8192,
+            inv_totals: BTreeMap::new(),
+            survival_bom: Vec::new(),
+            survival_needs_water_bucket: false,
+            survival_cost_bp_fp: 0,
             world_blocks: Vec::new(),
             mat_filter: MatFilter::All,
             mat_search: String::new(),
@@ -763,6 +789,57 @@ fn parse_counter_marker(msg: &str, keys: &[&str]) -> Option<usize> {
     None
 }
 
+fn effective_bom_items(st: &ClientUiState) -> Vec<(String, u32)> {
+    let base: Vec<(String, u32)> = if st.player_is_survival && !st.survival_bom.is_empty() {
+        st.survival_bom.clone()
+    } else {
+        st.preview_bom
+            .iter()
+            .map(|(id, c)| (id.clone(), (*c).min(u32::MAX as usize) as u32))
+            .collect()
+    };
+    if st.player_is_survival && st.bom_missing_only {
+        base.into_iter()
+            .filter(|(id, need)| st.inv_totals.get(id).copied().unwrap_or(0) < *need)
+            .collect()
+    } else {
+        base
+    }
+}
+
+fn survival_readiness(st: &ClientUiState) -> (u32, u32, u32, usize) {
+    let items: &[(String, u32)] = if !st.survival_bom.is_empty() {
+        &st.survival_bom
+    } else {
+        return (
+            0,
+            st.preview_total_blocks.min(u32::MAX as usize) as u32,
+            st.preview_total_blocks.min(u32::MAX as usize) as u32,
+            st.preview_bom.len(),
+        );
+    };
+    let mut ready = 0u32;
+    let mut total = 0u32;
+    let mut missing_items = 0u32;
+    let mut missing_types = 0usize;
+    for (id, need) in items {
+        let have = st.inv_totals.get(id).copied().unwrap_or(0);
+        let covered = have.min(*need);
+        ready = ready.saturating_add(covered);
+        total = total.saturating_add(*need);
+        if have < *need {
+            missing_items = missing_items.saturating_add(*need - have);
+            missing_types += 1;
+        }
+    }
+    if st.survival_needs_water_bucket && st.inv_totals.get("minecraft:water_bucket").copied().unwrap_or(0) == 0 {
+        missing_items = missing_items.saturating_add(1);
+        missing_types += 1;
+        total = total.saturating_add(1);
+    }
+    (ready, total, missing_items, missing_types)
+}
+
 pub fn on_server_response(resp: BuildResponse) {
     with_state(|st| {
         if resp.message == "__OPEN_GUI__" {
@@ -770,6 +847,20 @@ pub fn on_server_response(resp: BuildResponse) {
         } else if let Some(code) = resp.message.strip_prefix("__LANG__:") {
             if let Some(parsed) = UiLang::parse(code) {
                 apply_ui_lang(st, parsed, false);
+            }
+        } else if let Some(rest) = resp.message.strip_prefix("__SURVIVAL_CFG__:") {
+            let parts: Vec<&str> = rest.split(':').collect();
+            if parts.len() >= 8 {
+                st.server_allow_survival = parts[0] != "0";
+                st.server_allow_undo = parts[1] != "0";
+                st.server_allow_roads = parts[2] != "0";
+                st.server_allow_ender_chest = parts[3] != "0";
+                let mw = parts[4].parse::<u16>().unwrap_or(48).clamp(7, 96);
+                let md = parts[5].parse::<u16>().unwrap_or(48).clamp(7, 96);
+                let mh = parts[6].parse::<u16>().unwrap_or(32).clamp(5, 48);
+                st.server_surv_max = [mw, md, mh];
+                st.server_surv_max_blocks = parts[7].parse::<usize>().unwrap_or(8192).max(64);
+                st.dirty = true;
             }
         } else if let Some(rest) = resp.message.strip_prefix("__HISTORY__:") {
             let mut parts = rest.splitn(2, ':');
@@ -1435,9 +1526,18 @@ fn build_screen(st: &ClientUiState, size: [f32; 2]) -> BuiltScreen {
     let pad = 10.0;
     let inner_w = pw - pad * 2.0;
 
-    let bom_lbl = match lang {
-        UiLang::En => format!("Blocks: {}", st.preview_total_blocks),
-        UiLang::Ru => format!("Смета: {}", st.preview_total_blocks),
+    let bom_lbl = if st.player_is_survival && !st.survival_bom.is_empty() {
+        let (ready, total, _, _) = survival_readiness(st);
+        let pct = if total > 0 { ((ready * 100) / total).min(100) } else { 100 };
+        match lang {
+            UiLang::En => format!("BOM: {pct}%"),
+            UiLang::Ru => format!("Смета: {pct}%"),
+        }
+    } else {
+        match lang {
+            UiLang::En => format!("Blocks: {}", st.preview_total_blocks),
+            UiLang::Ru => format!("Смета: {}", st.preview_total_blocks),
+        }
     };
     let bom_btn = add_tip_btn(
         &mut w,
@@ -1592,6 +1692,7 @@ fn build_screen(st: &ClientUiState, size: [f32; 2]) -> BuiltScreen {
     let mut preset_grid_btns = Vec::new();
 
     let mut bom_back_btn = None;
+    let mut bom_missing_btn = None;
     let mut bom_copy_btn = None;
     let mut bom_up_btn = None;
     let mut bom_down_btn = None;
@@ -2028,8 +2129,9 @@ fn build_screen(st: &ClientUiState, size: [f32; 2]) -> BuiltScreen {
     } else if st.bom_open {
         let lx = px + pad;
         let r1_y = py + 23.0;
-        let back_w = 64.0;
-        let copy_w = 108.0;
+        let back_w = 58.0;
+        let copy_w = 82.0;
+        let miss_w = 88.0;
         bom_back_btn = Some(add_tip_btn(
             &mut w,
             &mut tooltips,
@@ -2039,11 +2141,28 @@ fn build_screen(st: &ClientUiState, size: [f32; 2]) -> BuiltScreen {
             tr(lang, "Close Estimate", "Закрыть смету"),
             tr(lang, "Return to main Building Generator menu.", "Вернуться в главное меню генератора."),
         ));
+        bom_missing_btn = Some(add_tip_btn(
+            &mut w,
+            &mut tooltips,
+            [lx + inner_w - copy_w - miss_w - 4.0, r1_y, miss_w, 17.0],
+            if st.bom_missing_only {
+                tr(lang, "Missing: ON", "Нехват.: ВКЛ")
+            } else {
+                tr(lang, "Missing: OFF", "Нехват.: ВСЕ")
+            },
+            true,
+            tr(lang, "Filter Missing Materials", "Фильтр недостающих блоков"),
+            tr(
+                lang,
+                "Show only items missing from your inventory for Survival mode building.",
+                "Показать только те ресурсы, которых не хватает в инвентаре для постройки в выживании.",
+            ),
+        ));
         bom_copy_btn = Some(add_tip_btn(
             &mut w,
             &mut tooltips,
             [lx + inner_w - copy_w, r1_y, copy_w, 17.0],
-            tr(lang, "Copy List", "Копир. смету"),
+            tr(lang, "Copy List", "Копировать"),
             true,
             tr(lang, "Copy Estimate", "Копировать смету"),
             tr(
@@ -2062,17 +2181,18 @@ fn build_screen(st: &ClientUiState, size: [f32; 2]) -> BuiltScreen {
         let col_gap = 6.0;
         let col_w = ((grid_inner_w - col_gap) * 0.5).floor();
 
-        let total_rows = st.preview_bom.len().div_ceil(2).max(1);
+        let bom_items = effective_bom_items(st);
+        let total_rows = bom_items.len().div_ceil(2).max(1);
         let max_scroll = total_rows.saturating_sub(vis_rows);
         let scroll = st.bom_scroll.min(max_scroll);
 
         for r in 0..vis_rows {
             for c in 0..2usize {
                 let idx = (scroll + r) * 2 + c;
-                if let Some((bid, cnt)) = st.preview_bom.get(idx) {
+                if let Some((bid, cnt)) = bom_items.get(idx) {
                     let tx = lx + (c as f32) * (col_w + col_gap);
                     let ty = grid_y + (r as f32) * row_h;
-                    bom_rows.push((bid.clone(), *cnt, [tx, ty, col_w, 16.5]));
+                    bom_rows.push((bid.clone(), *cnt as usize, [tx, ty, col_w, 16.5]));
                 }
             }
         }
@@ -2917,18 +3037,41 @@ fn build_screen(st: &ClientUiState, size: [f32; 2]) -> BuiltScreen {
     let redo_w = (inner_w * 0.19).floor();
     let close_w = inner_w - gen_w - reroll_w - undo_w - redo_w - gap * 4.0;
 
+    let generate_lbl = if st.player_is_survival {
+        let (_, _, miss_items, _) = survival_readiness(st);
+        if miss_items == 0 && !st.survival_bom.is_empty() {
+            tr(lang, "BUILD ✓", "ПОСТРОИТЬ ✓").to_owned()
+        } else if miss_items > 0 {
+            match lang {
+                UiLang::En => format!("BUILD (-{miss_items})"),
+                UiLang::Ru => format!("СТРОИТЬ (-{miss_items})"),
+            }
+        } else {
+            tr(lang, "BUILD (Surv.)", "ПОСТРОИТЬ").to_owned()
+        }
+    } else {
+        tr(lang, "GENERATE", "СГЕНЕРИРОВАТЬ").to_owned()
+    };
     let generate_btn = add_tip_btn(
         &mut w,
         &mut tooltips,
         [px + pad, foot_y, gen_w, 20.0],
-        tr(lang, "GENERATE", "СГЕНЕРИРОВАТЬ"),
+        generate_lbl,
         true,
         tr(lang, "Generate Structure", "Построить здание"),
-        tr(
-            lang,
-            "Build the configured structure in the selected world area (prompts area pick if unset).",
-            "Возвести постройку в выбранной зоне мира (если зона не задана, откроет выделение).",
-        ),
+        if st.player_is_survival {
+            tr(
+                lang,
+                "Build in Survival Fair-Play mode: consumes exact items 1:1 from Inventory & Ender Chest (no free loot/NPCs).",
+                "Честная стройка в выживании: списывает блоки 1:1 из инвентаря и Эндер-сундука (без халявного лута и NPC).",
+            )
+        } else {
+            tr(
+                lang,
+                "Build the configured structure in the selected world area (prompts area pick if unset).",
+                "Возвести постройку в выбранной зоне мира (если зона не задана, откроет выделение).",
+            )
+        },
     );
     let reroll_btn = add_tip_btn(
         &mut w,
@@ -3074,6 +3217,7 @@ fn build_screen(st: &ClientUiState, size: [f32; 2]) -> BuiltScreen {
             preset_down_btn,
             preset_grid_btns,
             bom_back_btn,
+            bom_missing_btn,
             bom_copy_btn,
             bom_up_btn,
             bom_down_btn,
@@ -3439,6 +3583,10 @@ fn handle_widget_input(host: &dyn ClientHost, input: impl FnOnce(&mut Widgets) -
                     st.dirty = true;
                 } else if Some(id) == h.bom_back_btn {
                     st.bom_open = false;
+                    st.bom_scroll = 0;
+                    st.dirty = true;
+                } else if Some(id) == h.bom_missing_btn {
+                    st.bom_missing_only = !st.bom_missing_only;
                     st.bom_scroll = 0;
                     st.dirty = true;
                 } else if Some(id) == h.bom_copy_btn {
@@ -4638,12 +4786,40 @@ pub fn on_client_tick_pre(host: &mut dyn ClientHost, _: &mut ClientTickPreEvent)
                 st.was_playing = true;
                 st.undo_count = 0;
                 st.redo_count = 0;
+                st.player_is_survival = false;
+                st.inv_totals.clear();
+                st.survival_bom.clear();
+                st.survival_cost_bp_fp = 0;
                 if st.pending_send_lang.is_none() {
                     st.pending_send_lang = Some(st.lang);
                 }
                 st.dirty = true;
             }
         });
+
+        if let Some(lp) = host.local_player() {
+            let is_creative = lp.is_creative(host);
+            let perm = lp.permission_level(host).unwrap_or(0);
+            let is_surv = is_creative == Some(false) || (is_creative != Some(true) && perm < 2);
+            let mut next_inv: BTreeMap<String, u32> = BTreeMap::new();
+            if is_surv && let Some(stacks) = lp.inventory(host) {
+                for stack in stacks {
+                    if let Some(id) = crate::gen_common::host_item_id(host, stack.item()) {
+                        *next_inv.entry(id).or_insert(0) += stack.count();
+                    }
+                }
+            }
+            with_state(|st| {
+                if st.player_is_survival != is_surv {
+                    st.player_is_survival = is_surv;
+                    st.dirty = true;
+                }
+                if st.inv_totals != next_inv {
+                    st.inv_totals = next_inv;
+                    st.dirty = true;
+                }
+            });
+        }
 
         let save_lang = with_state(|st| {
             if st.pending_save_lang {
@@ -4982,6 +5158,7 @@ fn format_bom_stack(count: usize, lang: UiLang) -> String {
 }
 
 fn format_bom_clipboard(st: &ClientUiState) -> String {
+    let bom_items = effective_bom_items(st);
     let mut out = match st.lang {
         UiLang::En => format!(
             "Building Generator — {} ({}) {}x{}x{} ({} blocks, {} types):\n",
@@ -4991,7 +5168,7 @@ fn format_bom_clipboard(st: &ClientUiState) -> String {
             st.depth,
             st.height,
             st.preview_total_blocks,
-            st.preview_bom.len()
+            bom_items.len()
         ),
         UiLang::Ru => format!(
             "Building Generator — {} ({}) {}x{}x{} ({} блоков, {} видов):\n",
@@ -5001,11 +5178,19 @@ fn format_bom_clipboard(st: &ClientUiState) -> String {
             st.depth,
             st.height,
             st.preview_total_blocks,
-            st.preview_bom.len()
+            bom_items.len()
         ),
     };
-    for (id, cnt) in &st.preview_bom {
-        out.push_str(&format!("- {id}: {}\n", format_bom_stack(*cnt, st.lang)));
+    for (id, cnt) in &bom_items {
+        if st.player_is_survival {
+            let have = st.inv_totals.get(id).copied().unwrap_or(0);
+            out.push_str(&format!("- {id}: {have}/{cnt}\n"));
+        } else {
+            out.push_str(&format!("- {id}: {}\n", format_bom_stack(*cnt as usize, st.lang)));
+        }
+    }
+    if st.player_is_survival && st.survival_needs_water_bucket {
+        out.push_str("- minecraft:water_bucket (x1 kept in inventory)\n");
     }
     out
 }
@@ -5045,7 +5230,7 @@ pub fn on_screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPost
 
     with_state(|st| {
         let (_, _, eff_w, eff_d, eff_h) = active.unwrap_or(([0, 0, 0], [0, 0, 0], st.width, st.depth, st.height));
-        ensure_preview_cached(st, eff_w, eff_d, eff_h);
+        ensure_preview_cached_with_host(Some(host), None, st, eff_w, eff_d, eff_h);
         if st.dirty
             || st
                 .screen
@@ -5057,6 +5242,8 @@ pub fn on_screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPost
             st.dirty = false;
         }
 
+        let surv_readiness = survival_readiness(st);
+        let surv_bom_non_empty = !st.survival_bom.is_empty();
         let Some(screen) = st.screen.as_mut() else {
             return;
         };
@@ -5104,6 +5291,26 @@ pub fn on_screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPost
             }
         };
         event.draw.text(&title, [px + pad, py + 6.0], 0xFFF8_FAFC, true);
+        let title_w = event.draw.text_width(&title);
+        let (mode_lbl, mode_bg, mode_fg) = if st.player_is_survival {
+            let (_, _, miss_cnt, _) = surv_readiness;
+            if !st.server_allow_survival {
+                (tr(lang, "NO SURV", "ЗАПРЕТ"), 0xAA7F_1D1D, 0xFFFCA5A5)
+            } else if miss_cnt == 0 && surv_bom_non_empty {
+                (tr(lang, "SURVIVAL ✓", "ВЫЖИВ. ✓"), 0xAA06_5F46, 0xFF6E_E7B7)
+            } else {
+                (tr(lang, "SURVIVAL", "ВЫЖИВ."), 0xAA78_350F, 0xFFFDE68A)
+            }
+        } else {
+            (tr(lang, "CREATIVE", "КРЕАТИВ"), 0xAA0C_4A6E, 0xFF7D_D3FC)
+        };
+        let badge_x = px + pad + title_w + 6.0;
+        let max_badge_right = px + pw - pad - 188.0;
+        let badge_w = event.draw.text_width(mode_lbl) + 8.0;
+        if badge_x + badge_w <= max_badge_right {
+            event.draw.fill([badge_x, py + 4.0, badge_w, 12.0], mode_bg);
+            event.draw.text(mode_lbl, [badge_x + 4.0, py + 6.0], mode_fg, true);
+        }
         let ver_badge = format!("v{}", crate::model::MOD_VERSION);
         let ver_w = event.draw.text_width(&ver_badge);
         event.draw.text(
@@ -5182,37 +5389,85 @@ pub fn on_screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPost
                 false,
             );
         } else if st.bom_open {
-            let hdr_txt = match (lang, st.air_only) {
-                (UiLang::En, false) => format!("Total: {} blocks ({} types)", st.preview_total_blocks, st.preview_bom.len()),
-                (UiLang::En, true) => format!("Total: {} blocks ({} types | Air Only)", st.preview_total_blocks, st.preview_bom.len()),
-                (UiLang::Ru, false) => format!("Всего: {} бл. ({} видов)", st.preview_total_blocks, st.preview_bom.len()),
-                (UiLang::Ru, true) => format!("Всего: {} бл. ({} видов | Т.возд)", st.preview_total_blocks, st.preview_bom.len()),
+            let hdr_txt = if st.player_is_survival {
+                let (ready, total, miss, _) = surv_readiness;
+                let pct = if total > 0 { ((ready * 100) / total).min(100) } else { 100 };
+                match lang {
+                    UiLang::En => format!("Ready: {pct}% ({ready}/{total}) | Miss: {miss}"),
+                    UiLang::Ru => format!("Готово: {pct}% ({ready}/{total}) | Нехв: {miss}"),
+                }
+            } else {
+                match (lang, st.air_only) {
+                    (UiLang::En, false) => format!("Total: {} blocks ({} types)", st.preview_total_blocks, st.preview_bom.len()),
+                    (UiLang::En, true) => format!("Total: {} blocks ({} types | Air Only)", st.preview_total_blocks, st.preview_bom.len()),
+                    (UiLang::Ru, false) => format!("Всего: {} бл. ({} видов)", st.preview_total_blocks, st.preview_bom.len()),
+                    (UiLang::Ru, true) => format!("Всего: {} бл. ({} видов | Т.возд)", st.preview_total_blocks, st.preview_bom.len()),
+                }
             };
-            event.draw.text(&hdr_txt, [px + pad + 68.0, py + 27.5], 0xFFE2_E8F0, false);
+            event.draw.text(&hdr_txt, [px + pad + 62.0, py + 27.5], 0xFFE2_E8F0, false);
 
             for (bid, cnt, rect) in &screen.bom_rows {
                 event.draw.fill(*rect, 0x551E_293B);
+                if st.player_is_survival {
+                    let have = st.inv_totals.get(bid).copied().unwrap_or(0);
+                    let need = *cnt as u32;
+                    let stripe = if have >= need { 0xFF22_C55E } else { 0xFFEF_4444 };
+                    event.draw.fill([rect[0], rect[1], 2.0, rect[3]], stripe);
+                }
                 if let Ok(ident) = Identifier::parse(bid)
                     && let Some(item_key) = host.item_key(&ident)
                 {
-                    event.draw.item(item_key, [rect[0] + 2.0, rect[1] + 2.2], 12.0);
+                    event.draw.item(item_key, [rect[0] + 3.0, rect[1] + 2.2], 12.0);
                 }
-                let short: String = short_block_name(bid).chars().take(16).collect();
-                event.draw.text(&short, [rect[0] + 17.0, rect[1] + 4.5], 0xFFE2_E8F0, false);
-                let qty = format_bom_stack(*cnt, lang);
+                let short: String = short_block_name(bid).chars().take(15).collect();
+                event.draw.text(&short, [rect[0] + 18.0, rect[1] + 4.5], 0xFFE2_E8F0, false);
+                let (qty, qcol) = if st.player_is_survival {
+                    let have = st.inv_totals.get(bid).copied().unwrap_or(0);
+                    let need = *cnt as u32;
+                    let ok = have >= need;
+                    (
+                        format!("{have}/{need}"),
+                        if ok { 0xFF4A_DE80 } else { 0xFFFCA5A5 },
+                    )
+                } else {
+                    (format_bom_stack(*cnt, lang), 0xFF38_BDF8)
+                };
                 let qw = event.draw.text_width(&qty);
-                event.draw.text(&qty, [rect[0] + rect[2] - qw - 3.0, rect[1] + 4.5], 0xFF38_BDF8, false);
+                event.draw.text(&qty, [rect[0] + rect[2] - qw - 3.0, rect[1] + 4.5], qcol, false);
             }
             if let Some(z) = screen.bom_scroll_zone {
                 draw_scrollbar(&mut *event.draw, z, event.screen.mouse);
             }
             let foot_y = py + ph - 30.0;
-            let foot_note = tr(
-                lang,
-                "Door/bed items count 1 per 2 blocks. Scroll wheel or drag bar.",
-                "Двери/кровати считаются 1 шт. за 2 блока. Колёсико/ползунок.",
-            );
-            event.draw.text(foot_note, [px + pad, foot_y - 23.0], 0xFF94_A3B8, false);
+            let foot_note = if st.player_is_survival {
+                let wb_note = if st.survival_needs_water_bucket {
+                    let has_wb = st.inv_totals.get("minecraft:water_bucket").copied().unwrap_or(0) > 0;
+                    match (lang, has_wb) {
+                        (UiLang::En, true) => " | Water Bucket: OK",
+                        (UiLang::En, false) => " | NEED 1 Water Bucket!",
+                        (UiLang::Ru, true) => " | Ведро воды: ЕСТЬ",
+                        (UiLang::Ru, false) => " | НУЖНО 1 ведро воды!",
+                    }
+                } else {
+                    ""
+                };
+                format!(
+                    "{}{wb_note}",
+                    tr(
+                        lang,
+                        "Main Inv (+Ender Chest on build). Green = OK, Red = Missing.",
+                        "Инвентарь (+Эндер-сундук при постройке). Зел. = есть, Красн. = нехв.",
+                    )
+                )
+            } else {
+                tr(
+                    lang,
+                    "Door/bed items count 1 per 2 blocks. Scroll wheel or drag bar.",
+                    "Двери/кровати считаются 1 шт. за 2 блока. Колёсико/ползунок.",
+                )
+                .to_owned()
+            };
+            event.draw.text(&foot_note, [px + pad, foot_y - 23.0], 0xFF94_A3B8, false);
         } else {
             // Draw static labels & item icons over tabs.
             match st.tab {
@@ -5356,8 +5611,24 @@ pub fn on_screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPost
                 (0, m) => format!(" | {}:{m}%", tr(lang, "M", "З")),
                 (w, m) => format!(" | {}:{w}% {}:{m}%", tr(lang, "W", "И"), tr(lang, "M", "З")),
             };
+            let over_surv_cap = st.player_is_survival
+                && (st.width > st.server_surv_max[0]
+                    || st.depth > st.server_surv_max[1]
+                    || st.height > st.server_surv_max[2]
+                    || st.preview_total_blocks > st.server_surv_max_blocks);
+            let limit_tag = if over_surv_cap {
+                format!(
+                    " | >MAX ({}x{}x{}/{})",
+                    st.server_surv_max[0],
+                    st.server_surv_max[1],
+                    st.server_surv_max[2],
+                    st.server_surv_max_blocks
+                )
+            } else {
+                String::new()
+            };
             let summary = format!(
-                "{} ({}) {}x{}x{} | {} {} ({}) | {} [{}]{air_tag}{aging_tag}",
+                "{} ({}) {}x{}x{} | {} {} ({}) | {} [{}]{air_tag}{aging_tag}{limit_tag}",
                 st.category.label(lang),
                 st.style.label(lang),
                 st.width,
@@ -5377,7 +5648,8 @@ pub fn on_screen_render_post(host: &dyn ClientHost, event: &mut ScreenRenderPost
                     tr(lang, "from text", "по тексту")
                 }
             );
-            event.draw.text(&summary, [px + pad, foot_y - 23.0], 0xFF94_A3B8, false);
+            let sum_col = if over_surv_cap { 0xFFFB_BF24 } else { 0xFF94_A3B8 };
+            event.draw.text(&summary, [px + pad, foot_y - 23.0], sum_col, false);
         }
         if let Some((pct, _, _, _)) = &st.build_progress {
             let bar_w = ((pw - pad * 2.0) * 0.36).floor();
@@ -5963,10 +6235,6 @@ fn ensure_preview_data(
     (qs.to_vec(), ls.to_vec(), st.preview_slice_y)
 }
 
-fn ensure_preview_cached(st: &mut ClientUiState, eff_w: u16, eff_d: u16, eff_h: u16) {
-    ensure_preview_cached_with_host(None, None, st, eff_w, eff_d, eff_h);
-}
-
 fn blueprint_block_hash(bp: &crate::generator::GeneratedBlueprint) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for (&[x, y, z], planned) in &bp.blocks {
@@ -6223,6 +6491,22 @@ fn ensure_preview_cached_with_host(
         st.bp_cache_key = Some(bp_key);
         st.world_mask_key = None;
         st.preview_key = None;
+        st.survival_cost_bp_fp = 0;
+    }
+
+    if let Some(h) = host
+        && st.survival_cost_bp_fp != st.cached_bp_fp
+        && let Some(bp) = st.cached_bp.as_ref()
+    {
+        let cost = crate::gen_common::compute_blueprint_survival_cost(h, bp);
+        if st.survival_bom != cost.items
+            || st.survival_needs_water_bucket != cost.needs_water_bucket
+        {
+            st.survival_bom = cost.items;
+            st.survival_needs_water_bucket = cost.needs_water_bucket;
+            st.dirty = true;
+        }
+        st.survival_cost_bp_fp = st.cached_bp_fp;
     }
 
     if let (Some(h), Some(orig)) = (host, bmin) {
@@ -6693,6 +6977,7 @@ pub(crate) fn test_audit_menu_tooltips() {
         let scr_bom = build_screen(&st_bom, screen_sz);
         let hb = &scr_bom.handles;
         assert_has_tip(&scr_bom, hb.bom_back_btn.unwrap(), "bom_back_btn");
+        assert_has_tip(&scr_bom, hb.bom_missing_btn.unwrap(), "bom_missing_btn");
         assert_has_tip(&scr_bom, hb.bom_copy_btn.unwrap(), "bom_copy_btn");
         assert_has_tip(&scr_bom, hb.bom_up_btn.unwrap(), "bom_up_btn");
         assert_has_tip(&scr_bom, hb.bom_down_btn.unwrap(), "bom_down_btn");
